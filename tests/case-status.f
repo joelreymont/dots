@@ -2,6 +2,8 @@
 \ gains and loses, the reason flag, the descendants that refuse a close, and
 \ the failures that leave every byte where it was. Each case is one `dot`
 \ command on its own store, or a short sequence where the behaviour is one.
+require src/lib/byte-buffer.f
+require src/lib/fs-mutate.f
 require dot.f
 using DOT-T
 package DOT-STATUS
@@ -1091,11 +1093,11 @@ s" off-legacy-linked-owner" ' OFF-LEGACY-LINKED-OWNER DOT-CASE
 
 NAME-MAX 3 - constant FILE-ID-MAX       \ the longest id a task file <id>.md names
 
-\ C's file in the own folder its legacy folder needs would be 1,028 bytes, past
-\ the path limit: the close refuses before C's file or folder moves.
+\ C's file in the own folder its legacy folder needs would be PATH-CAP + 5
+\ bytes: the close is rejected before C's file or folder moves.
 : OFF-LEGACY-PATH-CAP ( -- )
    s" t/t.md" s" T" s" open" 2 PUT-ISSUE
-   LONG BUF:CLEAR s" t/" L+ DEEP+ s" /" L+ [char] c FILE-ID-MAX L-BYTES s" .md" L+
+   LONG BUF:CLEAR s" t/" L+ MID-N MIDS+ s" /" L+ [char] c FILE-ID-MAX L-BYTES s" .md" L+
    L$ s" C" s" closed" 2 PUT-ISSUE
    LONG BUF:CLEAR [char] c FILE-ID-MAX L-BYTES s" /x.md" L+
    L$ s" X" s" closed" 2 PUT-ISSUE
@@ -1108,8 +1110,7 @@ NAME-MAX 3 - constant FILE-ID-MAX       \ the longest id a task file <id>.md nam
    s\" \nf .dots/" L+ [char] c FILE-ID-MAX L-BYTES
    s\" /x.md\n  ---\n  title: X\n  status: closed\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" L+
    s\" d .dots/t\nf .dots/t/t.md\n  ---\n  title: T\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" L+
-   s" d .dots/t/" L+ [char] x NAME-MAX L-BYTES
-   s\" \nd .dots/t/" L+ DEEP+ s\" \nf .dots/t/" L+ DEEP+ s" /" L+ [char] c FILE-ID-MAX L-BYTES
+   s" .dots/t/" MID-LINES+ s" f .dots/t/" L+ MID-N MIDS+ s" /" L+ [char] c FILE-ID-MAX L-BYTES
    s\" .md\n  ---\n  title: C\n  status: closed\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" L+
    L$ TREE=
 ;

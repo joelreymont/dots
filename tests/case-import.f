@@ -5,32 +5,33 @@
 \ case writes import.jsonl beside `.dots` and runs one import on its own store.
 require src/lib/fs.f
 require src/lib/fs-mutate.f
+require src/lib/byte-buffer.f
 require dot.f
 using DOT-T
 package DOT-IMPORT
 
 \ Write import.jsonl beside `.dots`.
-: JSONL ( ptr u8 n -- ) {: a:ptr u:n :}
-   s" ../import.jsonl" a u PUT ;
+: JSONL ( str -- ) {: a:str :}
+   s" ../import.jsonl" a PUT ;
 
 : IMPORT ( -- )
    s" init|--from-jsonl|import.jsonl" RUN ;
 
 \ The smallest valid row, which the padded cases repeat.
-: ROW-A ( -- ptr u8 n )
+: ROW-A ( -- str )
    s\" {\"id\":\"a\",\"title\":\"A\",\"status\":\"open\",\"priority\":1,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\"}" ;
 
 DYNAMIC-BUFFER LINE u8
 
 \ Append the row to import.jsonl count times, each padded with spaces to u
 \ bytes before its LF.
-: PADDED ( ptr u8 n n n -- )
-   {: row:ptr rowu:n u:n count:n :}
+: PADDED ( str n n -- )
+   {: row:str u:n count:n :}
    u 1+ LINE-RESERVE
-   row 0 LINE rowu BYTE-COPY
-   u rowu ?do 32 i LINE c! loop
+   row STR:data 0 LINE row STR:len BYTE-COPY
+   u row STR:len ?do 32 i LINE c! loop
    10 u LINE c!
-   count 0 ?do s" import.jsonl" FILE$ 0 LINE u 1+ FS:APPEND-FILE loop ;
+   count 0 ?do s" import.jsonl" FILE$ 0 LINE u 1+ >str FS:APPEND-FILE loop ;
 
 s" import" SECTION
 
@@ -1389,7 +1390,7 @@ s" held-edge-order" ' HELD-EDGE-ORDER DOT-CASE
 
 \ The tree both held-edge-duplicate cases leave: c waited on p and b's held
 \ edge to it is written.
-: HELD-DUPLICATE-TREE$ ( -- ptr u8 n )
+: HELD-DUPLICATE-TREE$ ( -- str )
    s\" d .dots
 d .dots/archive
 f .dots/b.md
@@ -1502,12 +1503,12 @@ f .dots/p.md
 ;
 s" parent-not-directory" ' PARENT-NOT-DIRECTORY DOT-CASE
 
-\ With p at the 1015-byte path, p's own folder is 1012 bytes: p's file there,
-\ 1017 bytes, fits PATH-CAP, but the 9-byte id's file, 1025 bytes, does
-\ not. The import ends before p gains a folder, as add -P refuses. The tree is
-\ read with the top folder renamed back to `a`.
+\ With p at the deep path, p's own folder is PATH-CAP - 11 bytes: p's file
+\ there, PATH-CAP - 6 bytes, fits PATH-CAP, but the 9-byte id's file, PATH-CAP
+\ + 2 bytes, does not. The import ends before p gains a folder, as add -P is
+\ rejected. The tree is read with the top folder renamed back to `a`.
 : CHILD-PATH-TOO-LONG ( -- )
-   LONG BUF:CLEAR s" a/" L+ D-NAME BCD+ s" /p.md" L+
+   LONG BUF:CLEAR s" a/" L+ D-NAME DEEP-PARENT+ s" /p.md" L+
    L$ s" P" s" open" 1 PUT-ISSUE
    s\" {\"id\":\"child-row\",\"title\":\"Child\",\"status\":\"open\",\"priority\":1,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\",\"dependencies\":[{\"depends_on_id\":\"p\",\"type\":\"parent-child\"}]}
 " JSONL
@@ -1518,9 +1519,8 @@ s" parent-not-directory" ' PARENT-NOT-DIRECTORY DOT-CASE
    s\" I/O error\n" ERR=
    false MOVE-TOP
    LONG BUF:CLEAR
-   s\" d .dots\nd .dots/a\nd .dots/a/" L+ [char] b NAME-MAX L-BYTES
-   s\" \nd .dots/a/" L+ [char] b NAME-MAX L-BYTES s" /" L+ [char] c NAME-MAX L-BYTES
-   s\" \nd .dots/a/" L+ D-NAME BCD+ s\" \nf .dots/a/" L+ D-NAME BCD+
+   s\" d .dots\nd .dots/a\n" L+ s" .dots/a/" MID-LINES+
+   s" d .dots/a/" L+ D-NAME DEEP-PARENT+ s\" \nf .dots/a/" L+ D-NAME DEEP-PARENT+
    s\" /p.md\n  ---\n  title: P\n  status: open\n  priority: 1\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\nd .dots/archive\n" L+
    L$ TREE=
 ;

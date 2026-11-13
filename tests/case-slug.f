@@ -5,6 +5,7 @@
 \ in path byte order, so the output and blocker order are the same on every
 \ filesystem. Each store's config fixes the prefix `p`, but those of cwd-prefix
 \ and slug-no-store-git, which have none.
+require src/lib/fs-mutate.f
 require dot.f
 using DOT-T
 package DOT-SLUG

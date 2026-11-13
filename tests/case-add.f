@@ -3,6 +3,8 @@
 \ Each case is one `dot add` on its own store, parent-folder then reading it
 \ with `tree`. A refused add leaves the store as it was: it writes no config,
 \ folder or archive.
+require src/lib/byte-buffer.f
+require src/lib/fs-mutate.f
 require dot.f
 using DOT-T
 package DOT-ADD
@@ -15,11 +17,11 @@ CONF 256 BUF:N>BLEN BUF:INIT
 create CONF-TREE BUF:HDR-BYTES allot    \ the tree expected beside it
 CONF-TREE 256 BUF:N>BLEN BUF:INIT
 
-: CONF+ ( ptr u8 n -- ) BUF:N>BLEN CONF BUF:APPEND-SPAN ;
-: CONF-TREE+ ( ptr u8 n -- ) BUF:N>BLEN CONF-TREE BUF:APPEND-SPAN ;
-: CONF$ ( -- ptr u8 n ) CONF BUF:SPAN$ BUF:BLEN>N ;
-: CONF-TREE$ ( -- ptr u8 n ) CONF-TREE BUF:SPAN$ BUF:BLEN>N ;
-: CONF-BYTES ( n n ptr a -- ) {: c:n k:n b:ptr :}
+: CONF+ ( str -- ) str> BUF:N>BLEN CONF BUF:APPEND-SPAN ;
+: CONF-TREE+ ( str -- ) str> BUF:N>BLEN CONF-TREE BUF:APPEND-SPAN ;
+: CONF$ ( -- str ) CONF BUF:SPAN$ BUF:BLEN>N >str ;
+: CONF-TREE$ ( -- str ) CONF-TREE BUF:SPAN$ BUF:BLEN>N >str ;
+: CONF-BYTES ( n n ^a -- ) {: c:n k:n b:^ :}
    k 0 ?do c b BUF:APPEND-BYTE loop ;
 
 s" add" SECTION
@@ -881,11 +883,11 @@ s" config-directory" ' CONFIG-DIRECTORY DOT-CASE
    s\" \n" CONF-TREE+ ;
 
 \ The prefix line add appends in config-write-at-limit.
-: AT-LIMIT-PREFIX ( -- ptr u8 n ) s\" prefix=config-write-at-limit\n" ;
+: AT-LIMIT-PREFIX ( -- str ) s\" prefix=config-write-at-limit\n" ;
 
 \ A config add rewrites to exactly the limit is written.
 : CONFIG-WRITE-AT-LIMIT ( -- )
-   CONFIG-LIMIT AT-LIMIT-PREFIX nip - {: n:n :}
+   CONFIG-LIMIT AT-LIMIT-PREFIX STR:len - {: n:n :}
    n PUT-PAD
    s" add|T" RUN
    s" A" SAVE-ID
@@ -1750,7 +1752,7 @@ s" pinned-free-long-path" ' PINNED-FREE-LONG-PATH DOT-CASE
 \ folder. The tree is read with the top folder renamed back to `a`.
 : PINNED-PARENT-PATH-TOO-LONG ( -- )
    PINNED-STORE
-   LONG BUF:CLEAR s" a/" L+ D-NAME BCD+ s" /p.md" L+
+   LONG BUF:CLEAR s" a/" L+ D-NAME DEEP-PARENT+ s" /p.md" L+
    L$ s" P" s" open" 2 PUT-ISSUE
    true MOVE-TOP
    s" add|Kid|-P|p" RUN-PINNED
@@ -1759,9 +1761,8 @@ s" pinned-free-long-path" ' PINNED-FREE-LONG-PATH DOT-CASE
    s\" I/O error\n" ERR=
    false MOVE-TOP
    LONG BUF:CLEAR
-   s\" d .dots\nd .dots/a\nd .dots/a/" L+ [char] b NAME-MAX L-BYTES
-   s\" \nd .dots/a/" L+ [char] b NAME-MAX L-BYTES s" /" L+ [char] c NAME-MAX L-BYTES
-   s\" \nd .dots/a/" L+ D-NAME BCD+ s\" \nf .dots/a/" L+ D-NAME BCD+
+   s\" d .dots\nd .dots/a\n" L+ s" .dots/a/" MID-LINES+
+   s" d .dots/a/" L+ D-NAME DEEP-PARENT+ s\" \nf .dots/a/" L+ D-NAME DEEP-PARENT+
    s\" /p.md\n  ---\n  title: P\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" L+
    s\" f .dots/a.md
   ---
@@ -1780,13 +1781,14 @@ f .dots/config
 ;
 s" pinned-parent-path-too-long" ' PINNED-PARENT-PATH-TOO-LONG DOT-CASE
 
-\ With a 210-byte d folder, p's own folder for the 20-byte id is 1005 bytes:
-\ the child's file there, 1023 bytes, fits PATH-CAP, but p's own file
-\ there, 1029 bytes, does not. add refuses before p gains a folder.
-210 constant OWN-D-NAME                 \ the d folder that bounds p's own path
+\ With a 210-byte last folder, p's own folder for the 20-byte id is PATH-CAP
+\ - 18 bytes: the child's file there, PATH-CAP bytes, fits PATH-CAP, but p's
+\ own file there, PATH-CAP + 6 bytes, does not. add is rejected before p gains
+\ a folder.
+210 constant OWN-D-NAME                 \ the last folder that bounds p's own path
 : PINNED-PARENT-OWN-PATH-TOO-LONG ( -- )
    PINNED-STORE
-   LONG BUF:CLEAR s" a/" L+ OWN-D-NAME BCD+ s" /pppppppppppppppppppp.md" L+
+   LONG BUF:CLEAR s" a/" L+ OWN-D-NAME DEEP-PARENT+ s" /pppppppppppppppppppp.md" L+
    L$ s" P" s" open" 2 PUT-ISSUE
    true MOVE-TOP
    s" add|Kid|-P|pppppppppppppppppppp" RUN-PINNED
@@ -1795,9 +1797,8 @@ s" pinned-parent-path-too-long" ' PINNED-PARENT-PATH-TOO-LONG DOT-CASE
    s\" I/O error\n" ERR=
    false MOVE-TOP
    LONG BUF:CLEAR
-   s\" d .dots\nd .dots/a\nd .dots/a/" L+ [char] b NAME-MAX L-BYTES
-   s\" \nd .dots/a/" L+ [char] b NAME-MAX L-BYTES s" /" L+ [char] c NAME-MAX L-BYTES
-   s\" \nd .dots/a/" L+ OWN-D-NAME BCD+ s\" \nf .dots/a/" L+ OWN-D-NAME BCD+
+   s\" d .dots\nd .dots/a\n" L+ s" .dots/a/" MID-LINES+
+   s" d .dots/a/" L+ OWN-D-NAME DEEP-PARENT+ s\" \nf .dots/a/" L+ OWN-D-NAME DEEP-PARENT+
    s\" /pppppppppppppppppppp.md\n  ---\n  title: P\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" L+
    s\" f .dots/a.md
   ---

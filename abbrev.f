@@ -4,13 +4,13 @@
 require src/lib/error.f
 require src/lib/string.f
 package DOT-READ
-: ABBREV-STR, ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u 255 > if E-STR-CAPACITY throw then
-   u c,  u 0 ?do a i + c@ c, loop ;
-: ABBREV, ( ptr u8 n ptr u8 n -- )
-   {: kp:ptr ku:n vp:ptr vu:n :}
-   kp ku ABBREV-STR, vp vu ABBREV-STR, ;
+: ABBREV-STR, ( str -- )
+   {: a:str :}
+   a STR:len 255 > if E-STR-CAPACITY throw then
+   a STR:len c,  a STR:len 0 ?do a STR:data i + c@ c, loop ;
+: ABBREV, ( str str -- )
+   {: kp:str vp:str :}
+   kp ABBREV-STR, vp ABBREV-STR, ;
 : ABBREV-ROWS ( -- )
    s" authentication"   s" auth" ABBREV,
    s" authorization"    s" authz" ABBREV,
@@ -134,14 +134,15 @@ package DOT-READ
    s" components"       s" comps" ABBREV, ;
 create ABBREV-TAB ABBREV-ROWS 0 c,
 \ The counted string at table offset at, and the offset past it.
-: ABBREV-AT ( n -- ptr u8 n n )
+: ABBREV-AT ( n -- str n )
    {: at:n :}
-   ABBREV-TAB at + 1+  ABBREV-TAB at + c@  dup at + 1+ ;
-: ABBREV ( ptr u8 n -- ptr u8 n )
-   {: a:ptr u:n :}
+   ABBREV-TAB BYTE-VIEW at + {: row:^ :}
+   row 1+ row c@ >str  row c@ at + 1+ ;
+: ABBREV ( str -- str )
+   {: a:str :}
    0 begin ABBREV-TAB over + c@ 0<> while
-      ABBREV-AT ABBREV-AT {: kp:ptr ku:n vp:ptr vu:n at:n :}
-      a u kp ku STR= if vp vu exit then
+      ABBREV-AT ABBREV-AT {: kp:str vp:str at:n :}
+      a kp STR:= if vp exit then
       at
-   repeat drop a u ;
+   repeat drop a ;
 ;package

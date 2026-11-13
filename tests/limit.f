@@ -11,6 +11,7 @@ require src/lib/string.f
 require src/lib/process.f
 require src/lib/process-argv.f
 require src/lib/fd.f
+require src/lib/ffi-abi.f
 
 package DOT-LIMIT
 
@@ -22,10 +23,8 @@ package DOT-LIMIT
 65536 constant CAP
 
 PROCESS-SYMBOLS
-FUNCTION: GET-LIMIT getrlimit ( n ptr u8 -- i32 )
-   1 16 WRITES-BYTES
-;FUNCTION
-FUNCTION: SET-LIMIT setrlimit ( n ptr u8 -- i32 ) ;FUNCTION
+FUNCTION: GET-LIMIT getrlimit ( n ^u8 -- i32 ) ;FUNCTION
+FUNCTION: SET-LIMIT setrlimit ( n ^u8 -- i32 ) ;FUNCTION
 FUNCTION: SET-SIGNAL signal ( n n -- n ) ;FUNCTION
 
 create SAVED RLIMIT-BYTES allot
@@ -33,7 +32,7 @@ create NO-WRITES RLIMIT-BYTES allot
 create OUT CAP allot
 create ERR CAP allot
 
-: LIMIT! ( ptr u8 -- )
+: LIMIT! ( ^u8 -- )
    RLIMIT-FSIZE swap SET-LIMIT 0<> if E-FS-IO throw then ;
 
 \ The saved limit with a soft limit of 0; the hard limit stays, so the launcher
@@ -50,13 +49,13 @@ public
 : LAUNCH ( -- )
    SCRIPT-ARGC 1 < if s" usage: hb --load tests/limit.f -- <dot> <arg>..." 2 die then
    PROC-ARGV-RESET
-   SCRIPT-ARGC 1 ?do i SCRIPT-ARGV$ >LEN PROC-ARGV+ loop
+   SCRIPT-ARGC 1 ?do i SCRIPT-ARGV$ PROC-ARGV+ loop
    LOWER
-   0 SCRIPT-ARGV$ >LEN OUT CAP >LEN ERR CAP >LEN RUN-MS >MS
+   0 SCRIPT-ARGV$ OUT CAP >LEN ERR CAP >LEN RUN-MS >MS
    RUN-ARGV-CAPTURE-OUTCOME {: outu:len erru:len o:PROCESS:ending :}
    SAVED LIMIT!
-   1 >FD OUT outu LEN>N FD:WRITE-FULL
-   2 >FD ERR erru LEN>N FD:WRITE-FULL
+   1 >FD OUT outu LEN>N >str FD:WRITE-FULL
+   2 >FD ERR erru LEN>N >str FD:WRITE-FULL
    o PROCESS:ENDING>DEADLINE-RC RC>N {: rc:n :}
    rc 0<> if s" " rc die then ;
 

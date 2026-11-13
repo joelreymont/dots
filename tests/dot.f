@@ -32,7 +32,7 @@
 \ in dot's frontmatter. MODE sets permission bits, `.` being `.dots` itself,
 \ and RM-DIR removes a directory tree: `s" archive" RM-DIR` leaves a store
 \ without an archive. FILE$ is a path beside `.dots` for a Habu fs word no seed
-\ covers: `s" .git" FILE$ MAKE-DIRS`. MOVE-TOP reaches a path too deep for
+\ covers: `s" .git" FILE$ FS:MAKE-DIRS`. MOVE-TOP reaches a path too deep for
 \ FILE$: a case seeds it under `.dots/a` and renames `a` to its long name.
 \
 \ SAVE-ID captures the id on stdout's first line: the whole line, as add prints
@@ -72,12 +72,14 @@ require src/lib/fs.f
 require src/lib/fs-mutate.f
 require src/lib/fs-list.f
 require src/lib/fs-lock.f
+require src/lib/fd.f
 require src/lib/process.f
 require src/lib/process-argv.f
 require src/lib/process-env.f
-require src/lib/process-cwd.f
+require src/lib/spawn.f
 require src/lib/engine-id.f
 require src/lib/fmt.f
+require src/lib/ffi-abi.f
 require src/lib/test/runner.f
 
 package DOT-T
@@ -130,145 +132,146 @@ create CHUNK CHUNK-CAP allot
 create TEXT BUF:HDR-BYTES allot         \ a seeded file's bytes, or what a pipe gave
 create SNAP BUF:HDR-BYTES allot         \ TREE$
 create MASKED BUF:HDR-BYTES allot       \ the text a check compares
+create REL BUF:HDR-BYTES allot          \ the store-relative path DOTS$ forms
 DYNAMIC-BUFFER RAW u8                   \ a file read back
 DYNAMIC-BUFFER NAMES u8                 \ the open directories' names, each NUL-ended, innermost last
 variable NAMES-U
 
 \ ---- text ---------------------------------------------------------------------
 
-: B+ ( ptr u8 n ptr a -- ) {: a:ptr u:n b:ptr :}
-   a u BUF:N>BLEN b BUF:APPEND-SPAN ;
+: B+ ( str ^a -- ) {: a:str b:^ :}
+   a str> BUF:N>BLEN b BUF:APPEND-SPAN ;
 
-: B$ ( ptr a -- ptr u8 n )
-   BUF:SPAN$ BUF:BLEN>N ;
+: B$ ( ^a -- str )
+   BUF:SPAN$ BUF:BLEN>N >str ;
 
-: COPY! ( ptr u8 n ptr u8 n ptr n -- ) {: a:ptr u:n dst:ptr cap:n lenp:ptr :}
-   u cap > if E-STR-CAPACITY throw then
-   a dst u BYTE-COPY
-   u lenp ! ;
+: COPY! ( str str ^n -- ) {: a:str dst:str lenp:^ :}
+   a STR:len dst STR:len > if E-STR-CAPACITY throw then
+   a STR:data dst STR:data a STR:len BYTE-COPY
+   a STR:len lenp ! ;
 
-: JOIN! ( ptr u8 n ptr u8 n ptr u8 ptr n -- ) {: a:ptr u:n b:ptr v:n dst:ptr lenp:ptr :}
-   a u b v dst FS:JOIN-PATH lenp ! ;
+: JOIN! ( str str ^u8 ^n -- ) {: a:str b:str dst:^ lenp:^ :}
+   a b dst FS:JOIN-PATH lenp ! ;
 
-: STORE$ ( -- ptr u8 n ) STORE-BUF STORE-U @ ;
+: STORE$ ( -- str ) STORE-BUF STORE-U @ >str ;
 
 \ A path inside the store; the next call reuses the buffer.
-: FILE$ ( ptr u8 n -- ptr u8 n )
-   STORE$ 2swap FILE-BUF FILE-U JOIN!
-   FILE-BUF FILE-U @ ;
+: FILE$ ( str -- str )
+   STORE$ swap FILE-BUF FILE-U JOIN!
+   FILE-BUF FILE-U @ >str ;
 
 \ A path inside the repository, the directory the run started in; the next
 \ call reuses the buffer.
-: REPO$ ( ptr u8 n -- ptr u8 n )
-   SOURCE-ROOT:CWD$ 2swap REPO-BUF REPO-U JOIN!
-   REPO-BUF REPO-U @ ;
+: REPO$ ( str -- str )
+   SOURCE-ROOT:CWD$ swap REPO-BUF REPO-U JOIN!
+   REPO-BUF REPO-U @ >str ;
 
-: DOTS$ ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
-   SB-RESET s" .dots/" SB-APPEND a u SB-APPEND SB$ FILE$ ;
+: DOTS$ ( str -- str ) {: a:str :}
+   REL BUF:CLEAR s" .dots/" REL B+ a REL B+ REL B$ FILE$ ;
 
 \ Make the directories above the path.
-: PARENTS ( ptr u8 n -- ) {: f:ptr fu:n :}
-   fu begin dup 0 > while
-      dup 1- f + c@ [char] / = if 1- f swap FS:MAKE-DIRS 0 else 1- then
+: PARENTS ( str -- ) {: f:str :}
+   f STR:len begin dup 0 > while
+      dup 1- f STR:data + c@ [char] / = if 1- f STR:data swap >str FS:MAKE-DIRS 0 else 1- then
    repeat drop ;
 
-: READ-FILE ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
-   a u FS:FILE-SIZE {: size:n :}
+: READ-FILE ( str -- str ) {: a:str :}
+   a FS:FILE-SIZE {: size:n :}
    size 1+ RAW-RESERVE
-   a u 0 RAW size FS:READ-ALL {: got:n :}
-   0 RAW got ;
+   a 0 RAW size FS:READ-ALL {: got:n :}
+   0 RAW got >str ;
 
 \ ---- ids and masking ------------------------------------------------------------
 
-: ID-SLOT ( n -- ptr u8 ) {: k:n :}
+: ID-SLOT ( n -- ^u8 ) {: k:n :}
    k 0 < if E-TBL-BOUNDS throw then
    k ID-MAX >= if E-TBL-BOUNDS throw then
    k ID-CAP * IDS + ;
 
-: ID-U-PTR ( n -- ptr n ) {: k:n :}
+: ID-U-PTR ( n -- ^n ) {: k:n :}
    k 0 < if E-TBL-BOUNDS throw then
    k ID-MAX >= if E-TBL-BOUNDS throw then
    k cells ID-US + ;
 
-: ID$ ( n -- ptr u8 n ) {: k:n :}
-   k ID-SLOT k ID-U-PTR @ ;
+: ID$ ( n -- str ) {: k:n :}
+   k ID-SLOT k ID-U-PTR @ >str ;
 
 : IDS-RESET ( -- )
    ID-MAX 0 ?do 0 i ID-U-PTR ! loop ;
 
-: LETTER ( ptr u8 n -- n ) {: a:ptr u:n :}
-   u 1 <> if E-TBL-BOUNDS throw then
-   a c@ [char] A - ;
+: LETTER ( str -- n ) {: a:str :}
+   a STR:len 1 <> if E-TBL-BOUNDS throw then
+   a STR:data c@ [char] A - ;
 
 \ The saved id an argument `@A` names, else the argument itself.
-: EXPAND ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
-   u 2 <> if a u exit then
-   a c@ [char] @ <> if a u exit then
-   a 1+ 1 LETTER {: k:n :}
-   k ID$ dup 0= if E-TBL-BOUNDS throw then ;
+: EXPAND ( str -- str ) {: a:str :}
+   a STR:len 2 <> if a exit then
+   a STR:data c@ [char] @ <> if a exit then
+   a STR:data 1+ 1 >str LETTER {: k:n :}
+   k ID$ dup STR:len 0= if E-TBL-BOUNDS throw then ;
 
 \ The saved id the text starts with, or -1.
-: ID-AT ( ptr u8 n -- n ) {: a:ptr u:n :}
+: ID-AT ( str -- n ) {: a:str :}
    ID-MAX 0 ?do
-      i ID$ {: id:ptr idu:n :}
-      idu 0 > idu u <= and if
-         a idu id idu STR= if i unloop exit then
+      i ID$ {: id:str :}
+      id STR:len 0 > id STR:len a STR:len <= and if
+         a STR:data id STR:len >str id STR:= if i unloop exit then
       then
    loop -1 ;
 
-: JSON-ID-KEY ( -- ptr u8 n ) s\" {\"id\":\"" ;
+: JSON-ID-KEY ( -- str ) s\" {\"id\":\"" ;
 
 \ The id a line of dot's output names: the first `id` of a JSON line, as in
 \ `{"id":"…"` and `[{"id":"…"`, empty when unterminated, else the whole line.
 \ The ids dot makes need no JSON escape.
-: LINE-ID ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
-   a u s" [" STARTS-WITH? if 1 else 0 then {: list:n :}
-   a list + u list - JSON-ID-KEY STARTS-WITH? 0= if a u exit then
-   list JSON-ID-KEY nip + {: at:n :}
-   a at + u at - [char] " INDEX-OF MATCH option
-      none OF a 0 ENDOF
-      some OF IDX>N {: end:n :} a at + end ENDOF
+: LINE-ID ( str -- str ) {: a:str :}
+   a s" [" STR:STARTS-WITH? if 1 else 0 then {: list:n :}
+   a STR:data list + a STR:len list - >str JSON-ID-KEY STR:STARTS-WITH? 0= if a exit then
+   list JSON-ID-KEY STR:len + {: at:n :}
+   a STR:data at + a STR:len at - >str [char] " STR:INDEX-OF MATCH option
+      none OF a STR:data 0 >str ENDOF
+      some OF IDX>N {: end:n :} a STR:data at + end >str ENDOF
    ;MATCH ;
 
 : HEX-BYTE? ( n -- bool ) {: c:n :}
-   c STR-DIGIT? c [char] a >= c [char] f <= and or ;
+   c STR:DIGIT? c [char] a >= c [char] f <= and or ;
 
 \ Whether the text ends in HEX-U lowercase hex digits, a new id's random part.
-: HEX-TAIL? ( ptr u8 n -- bool ) {: a:ptr u:n :}
-   u HEX-U < if false exit then
+: HEX-TAIL? ( str -- bool ) {: a:str :}
+   a STR:len HEX-U < if false exit then
    HEX-U 0 ?do
-      a u + HEX-U - i + c@ HEX-BYTE? 0= if false unloop exit then
+      a str> + HEX-U - i + c@ HEX-BYTE? 0= if false unloop exit then
    loop true ;
 
-: TIME-SHAPE ( -- ptr u8 n ) s" dddd-dd-ddTdd:dd:dd.dddddd+dd:dd" ;
+: TIME-SHAPE ( -- str ) s" dddd-dd-ddTdd:dd:dd.dddddd+dd:dd" ;
 
 : TIME-BYTE? ( n n -- bool ) {: c:n want:n :}
-   want [char] d = if c STR-DIGIT? exit then
+   want [char] d = if c STR:DIGIT? exit then
    want [char] + = if c [char] + = c [char] - = or exit then
    c want = ;
 
 \ Whether the text starts with a timestamp dot generates.
-: TIME-AT? ( ptr u8 n -- bool ) {: a:ptr u:n :}
-   TIME-SHAPE {: shape:ptr shapeu:n :}
-   u shapeu < if false exit then
-   shapeu 0 ?do
-      a i + c@ shape i + c@ TIME-BYTE? 0= if false unloop exit then
+: TIME-AT? ( str -- bool ) {: a:str :}
+   TIME-SHAPE {: shape:str :}
+   a STR:len shape STR:len < if false exit then
+   shape STR:len 0 ?do
+      a STR:data i + c@ shape STR:data i + c@ TIME-BYTE? 0= if false unloop exit then
    loop true ;
 
-: MASK ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
+: MASK ( str -- str ) {: a:str :}
    MASKED BUF:CLEAR
-   0 begin dup u < while {: at:n :}
-      a at + u at - ID-AT {: k:n :}
+   0 begin dup a STR:len < while {: at:n :}
+      a STR:data at + a STR:len at - >str ID-AT {: k:n :}
       k 0 >= if
          [char] < MASKED BUF:APPEND-BYTE
          k [char] A + MASKED BUF:APPEND-BYTE
          [char] > MASKED BUF:APPEND-BYTE
-         at k ID$ nip +
-      else a at + u at - TIME-AT? if
+         at k ID$ STR:len +
+      else a STR:data at + a STR:len at - >str TIME-AT? if
          s" <time>" MASKED B+
-         at TIME-SHAPE nip +
+         at TIME-SHAPE STR:len +
       else
-         a at + c@ MASKED BUF:APPEND-BYTE
+         a STR:data at + c@ MASKED BUF:APPEND-BYTE
          at 1+
       then then
    repeat drop
@@ -276,61 +279,47 @@ variable NAMES-U
 
 \ ---- the store's tree -----------------------------------------------------------
 
-: WALK$ ( -- ptr u8 n ) WALK-BUF WALK-U @ ;
-: REL$ ( -- ptr u8 n ) WALK-BUF REL-AT @ + WALK-U @ REL-AT @ - ;
+: WALK$ ( -- str ) WALK-BUF WALK-U @ >str ;
+: REL$ ( -- str ) WALK-BUF REL-AT @ + WALK-U @ REL-AT @ - >str ;
 
 \ Step into a child of the visited entry; the old length steps back out.
-: WALK-PUSH ( ptr u8 n -- n ) {: a:ptr u:n :}
+: WALK-PUSH ( str -- n ) {: a:str :}
    WALK-U @ {: old:n :}
-   old u + 1+ PATH-CAP > if E-FS-CAPACITY throw then
+   old a STR:len + 1+ PATH-CAP > if E-FS-CAPACITY throw then
    [char] / WALK-BUF old + c!
-   a WALK-BUF old + 1+ u BYTE-COPY
-   old u + 1+ WALK-U !
+   a STR:data WALK-BUF old + 1+ a STR:len BYTE-COPY
+   old a STR:len + 1+ WALK-U !
    old ;
 
-: ENTRY ( ptr u8 n -- )
+: ENTRY ( str -- )
    SNAP B+ s"  " SNAP B+ REL$ SNAP B+ ;
 
 : SNAP-FILE ( -- )
    s" f" ENTRY 10 SNAP BUF:APPEND-BYTE
-   WALK$ READ-FILE {: a:ptr u:n :}
-   0 begin dup u < while {: from:n :}
-      a u 10 from SPLIT-NEXT drop {: line:ptr lineu:n next:n :}
-      s"   " SNAP B+ line lineu SNAP B+ 10 SNAP BUF:APPEND-BYTE
+   WALK$ READ-FILE {: a:str :}
+   0 begin dup a STR:len < while {: from:n :}
+      a 10 from STR:SPLIT-NEXT drop {: line:str next:n :}
+      s"   " SNAP B+ line SNAP B+ 10 SNAP BUF:APPEND-BYTE
       next
    repeat drop
-   u 0 > if
-      a u + 1- c@ 10 <> if s\" \\\n" SNAP B+ then
+   a STR:len 0 > if
+      a str> + 1- c@ 10 <> if s\" \\\n" SNAP B+ then
    then
    s\" .\n" SNAP B+ ;
 
-PROCESS-SYMBOLS
-FUNCTION: READLINK-CALL readlink ( ptr u8 ptr u8 n -- n )
-   1 2 WRITES-ARG
-;FUNCTION
-
-\ The symlink's target into dst, its length answered. A link that would not
-\ fit is E-FS-CAPACITY, not silently truncated.
-: READ-LINK ( ptr u8 n SPAN:span<u8> -- n ) {: pa:ptr pu dst :}
-   pa pu FS:TRY-LSTAT 0= if E-FS-STAT throw then
-   FS:STAT-MODE@ FS:S-IFMT and FS-ABI:S-IFLNK <> if E-FS-STAT throw then
-   FS:STAT-SIZE@ dst SPAN:LEN > if E-FS-CAPACITY throw then
-   pa pu FS:>PATHZ dst SPAN:$ READLINK-CALL {: n :}
-   n 0 < if E-FS-IO throw then
-   n ;
-
 : SNAP-LINK ( -- )
    s" l" ENTRY s"  -> " SNAP B+
-   WALK$ LINK-BUF READ-LINK {: n:n :}
-   LINK-BUF SPAN:$ drop n SNAP B+ 10 SNAP BUF:APPEND-BYTE ;
+   WALK$ FS:>PATHZ LINK-BUF readlink {: n:n :}
+   n 0 < if E-FS-IO throw then
+   LINK-BUF SPAN:$ STR:data n >str SNAP B+ 10 SNAP BUF:APPEND-BYTE ;
 
 \ Append the name, NUL-ended: a name holds any byte but NUL and `/`.
-: NAME+ ( ptr u8 n -- ) {: a:ptr u:n :}
+: NAME+ ( str -- ) {: a:str :}
    NAMES-U @ {: at:n :}
-   at u + 1+ NAMES-RESERVE
-   a 0 NAMES at + u BYTE-COPY
-   0 0 NAMES at u + + c!
-   at u + 1+ NAMES-U ! ;
+   at a STR:len + 1+ NAMES-RESERVE
+   a STR:data 0 NAMES at + a STR:len BYTE-COPY
+   0 0 NAMES at a STR:len + + c!
+   at a STR:len + 1+ NAMES-U ! ;
 
 \ The names of the visited directory, appended to NAMES; answers where they
 \ start and end.
@@ -339,10 +328,10 @@ FUNCTION: READLINK-CALL readlink ( ptr u8 ptr u8 n -- n )
    WALK$ [: NAME+ ;] FS-LIST:EACH
    at NAMES-U @ ;
 
-: NAME@ ( n -- ptr u8 n ) {: at:n :}
-   0 NAMES at + {: a:ptr :}
+: NAME@ ( n -- str ) {: at:n :}
+   0 NAMES at + {: a:^ :}
    0 begin a over + c@ 0<> while 1+ repeat {: u:n :}
-   a u ;
+   a u >str ;
 
 variable BEST
 
@@ -351,12 +340,12 @@ variable BEST
 : NEXT-NAME ( n n n -- n ) {: at:n end:n prev:n :}
    -1 BEST !
    at begin dup end < while {: from:n :}
-      prev 0 < if true else prev NAME@ from NAME@ STR< then
+      prev 0 < if true else prev NAME@ from NAME@ STR:< then
       if
-         BEST @ 0 < if true else from NAME@ BEST @ NAME@ STR< then
+         BEST @ 0 < if true else from NAME@ BEST @ NAME@ STR:< then
          if from BEST ! then
       then
-      from NAME@ nip 1+ from +
+      from NAME@ STR:len 1+ from +
    repeat drop
    BEST @ ;
 
@@ -374,59 +363,59 @@ variable BEST
    repeat drop
    at NAMES-U ! ;
 
-: SNAP$ ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
+: SNAP$ ( str -- str ) {: a:str :}
    SNAP BUF:CLEAR
    0 NAMES-U !
-   STORE$ WALK-BUF PATH-CAP WALK-U COPY!
+   STORE$ WALK-BUF PATH-CAP >str WALK-U COPY!
    WALK-U @ 1+ REL-AT !
-   a u WALK-PUSH drop
+   a WALK-PUSH drop
    WALK$ FS:SYMLINK? WALK$ FS:EXISTS? or if SNAP-ENTRY then
    SNAP B$ ;
 
-: TREE$ ( -- ptr u8 n ) s" .dots" SNAP$ ;
+: TREE$ ( -- str ) s" .dots" SNAP$ ;
 
 \ The text's first line that starts with the prefix, else an empty span.
-: LINE-AT ( ptr u8 n ptr u8 n -- ptr u8 n ) {: a:ptr u:n p:ptr pu:n :}
-   0 begin dup u < while {: from:n :}
-      a u 10 from SPLIT-NEXT drop {: line:ptr lineu:n next:n :}
-      lineu pu >= if
-         line pu p pu STR= if line lineu exit then
+: LINE-AT ( str str -- str ) {: a:str p:str :}
+   0 begin dup a STR:len < while {: from:n :}
+      a 10 from STR:SPLIT-NEXT drop {: line:str next:n :}
+      line STR:len p STR:len >= if
+         line STR:data p STR:len >str p STR:= if line exit then
       then
       next
    repeat drop
-   a 0 ;
+   a STR:data 0 >str ;
 
 PROCESS-SYMBOLS
-FUNCTION: MKFIFO-CALL mkfifo ( ptr u8 n -- i32 ) ;FUNCTION
+FUNCTION: MKFIFO-CALL mkfifo ( ^u8 u32 -- i32 ) ;FUNCTION
 FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 420 constant FIFO-MODE                  \ 0644
 
 \ ---- running dot ----------------------------------------------------------------
 
 \ The parent's value of the variable; the run dies when the parent lacks it.
-: ENV-COPY ( ptr u8 n -- ) {: a:ptr u:n :}
-   a u GETENV {: v:ptr vu:n :}
-   v NULL-PTR = if
-      SB-RESET s" tests: the environment lacks " SB-APPEND a u SB-APPEND SB$ 2 die
+: ENV-COPY ( str -- ) {: a:str :}
+   a GETENV {: v:str :}
+   v STR:data NULL-PTR = if
+      SB-RESET s" tests: the environment lacks " SB-APPEND a SB-APPEND SB$ 2 die
    then
-   a u >LEN v vu >LEN PROC-ENV+ ;
+   a v PROC-ENV+ ;
 
-: ARGV+ ( ptr u8 n -- ) {: a:ptr u:n :}
-   u 0= if exit then
-   a u ARG-SEP 0 begin SPLIT-NEXT while {: arg:ptr argu:n next:n :}
-      arg argu EXPAND >LEN PROC-ARGV+
-      a u ARG-SEP next
-   repeat drop 2drop ;
+: ARGV+ ( str -- ) {: a:str :}
+   a STR:len 0= if exit then
+   a ARG-SEP 0 begin STR:SPLIT-NEXT while {: arg:str next:n :}
+      arg EXPAND PROC-ARGV+
+      a ARG-SEP next
+   repeat drop drop ;
 
 \ The stream's file, `out` or `err`, suffixed with CHILD's number.
-: STREAM$ ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
-   SB-RESET a u SB-APPEND
+: STREAM$ ( str -- str ) {: a:str :}
+   SB-RESET a SB-APPEND
    CHILD-K @ 0 >= if [char] - SB-APPEND-C CHILD-K @ FMT:SB-INT then
    SB$ FILE$ ;
 
-: OPEN-OUT ( ptr u8 n -- n ) {: a:ptr u:n :}
-   a u STREAM$ s" " FS:WRITE-ALL
-   a u STREAM$ FS:OPEN-APPEND-FD ;
+: OPEN-OUT ( str -- n ) {: a:str :}
+   a STREAM$ s" " FS:WRITE-ALL
+   a STREAM$ FS:OPEN-APPEND-FD ;
 
 : OPEN-NULL ( -- n )
    s" /dev/null" FS:>PATHZ open-rd {: fd:n :}
@@ -438,9 +427,9 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 
 \ A request for the prepared program, argv and environment in the store, with
 \ stdin in, stdout out (closed when out is -1) and stderr err.
-: LAUNCH-REQUEST ( ptr u8 ptr ptr u8 ptr ptr u8 n n n -- PROCESS:request )
-   {: pathz:ptr argv:ptr envp:ptr in:n out:n err:n :}
-   pathz dup ZLEN PROCESS:NEW PROCESS:HERMETIC
+: LAUNCH-REQUEST ( ^u8 ^^u8 ^^u8 n n n -- PROCESS:request )
+   {: pathz argv envp in:n out:n err:n :}
+   pathz dup ZLEN >str PROCESS:NEW PROCESS:HERMETIC
    argv PROCESS:ARGV-ROWS envp PROCESS:ENV-ROWS
    STORE$ PROCESS:CWD
    0 >FD in >FD PROCESS:FD
@@ -451,12 +440,12 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 \ built and the fd as its stdout, which LAUNCH-PATHED closes once the child
 \ holds it; -1 starts the child with stdout closed. stdin is /dev/null and
 \ stderr the `err` file.
-: LAUNCH-PATHED ( ptr u8 n n -- pid ) {: prog:ptr progu:n out:n :}
+: LAUNCH-PATHED ( str n -- pid ) {: prog:str out:n :}
    s" HOME" ENV-COPY
-   s" TZ" >LEN s" UTC" >LEN PROC-ENV+
+   s" TZ" s" UTC" PROC-ENV+
    OPEN-NULL {: in:n :}
    s" err" OPEN-OUT {: err:n :}
-   [: prog progu >LEN PROC-ARGV-PREPARE PROC-ENV-PREPARE in out err
+   [: prog PROC-ARGV-PREPARE PROC-ENV-PREPARE in out err
       LAUNCH-REQUEST PROCESS:SPAWN ;]
    [: PROC-ARGV-ENV-RESET ;] finally {: pid:pid :}
    in CLOSE err CLOSE
@@ -464,64 +453,65 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
    pid ;
 
 \ LAUNCH-PATHED with the parent's PATH.
-: LAUNCH ( ptr u8 n n -- pid )
+: LAUNCH ( str n -- pid )
    s" PATH" ENV-COPY LAUNCH-PATHED ;
 
 \ Make dot's argv the |-separated arguments; answers bin/dot for LAUNCH.
-: DOT-ARGV ( ptr u8 n -- ptr u8 n )
+: DOT-ARGV ( str -- str )
    PROC-ARGV-ENV-RESET
    ARGV+
-   DOT-BUF DOT-U @ ;
+   DOT-BUF DOT-U @ >str ;
 
 \ `<section>/<case>`, the name PASS and FAIL lines give.
-: CASE$ ( -- ptr u8 n )
-   SB-RESET SECTION-BUF SECTION-U @ SB-APPEND [char] / SB-APPEND-C
-   CASE-BUF CASE-U @ SB-APPEND SB$ ;
+: CASE$ ( -- str )
+   SB-RESET SECTION-BUF SECTION-U @ >str SB-APPEND [char] / SB-APPEND-C
+   CASE-BUF CASE-U @ >str SB-APPEND SB$ ;
 
 \ A check's name: the case's, then what it compares.
-: LABEL ( ptr u8 n -- ptr u8 n ) {: a:ptr u:n :}
-   CASE$ LABEL-BUF LABEL-CAP LABEL-U COPY!
-   LABEL-U @ u + 1+ LABEL-CAP > if E-STR-CAPACITY throw then
+: LABEL ( str -- str ) {: a:str :}
+   CASE$ LABEL-BUF LABEL-CAP >str LABEL-U COPY!
+   LABEL-U @ a STR:len + 1+ LABEL-CAP > if E-STR-CAPACITY throw then
    32 LABEL-BUF LABEL-U @ + c!
-   a LABEL-BUF LABEL-U @ + 1+ u BYTE-COPY
-   LABEL-U @ u + 1+ LABEL-U !
-   LABEL-BUF LABEL-U @ ;
+   a STR:data LABEL-BUF LABEL-U @ + 1+ a STR:len BYTE-COPY
+   LABEL-U @ a STR:len + 1+ LABEL-U !
+   LABEL-BUF LABEL-U @ >str ;
 
-: FIRST-LINE$ ( -- ptr u8 n )
-   s" out" STREAM$ READ-FILE 10 0 SPLIT-NEXT 2drop ;
+: FIRST-LINE$ ( -- str )
+   s" out" STREAM$ READ-FILE 10 0 STR:SPLIT-NEXT 2drop ;
 
 \ Keep the text as the letter's id; an empty or oversized one fails the case.
-: KEEP-ID ( ptr u8 n ptr u8 n -- ) {: id:ptr idu:n la:ptr lu:n :}
-   la lu LETTER {: k:n :}
-   idu 0 > idu ID-CAP <= and {: ok:bool :}
+: KEEP-ID ( str str -- ) {: id:str la:str :}
+   la LETTER {: k:n :}
+   id STR:len 0 > id STR:len ID-CAP <= and {: ok:bool :}
    ok s" id" LABEL GT-CHECK
    ok if
-      id k ID-SLOT idu BYTE-COPY
-      idu k ID-U-PTR !
+      id STR:data k ID-SLOT id STR:len BYTE-COPY
+      id STR:len k ID-U-PTR !
    then ;
 
-\ Build tests/probe.c into the run's root with cc; the run dies without cc,
-\ since no other suite covers what RUN-PROBE and RUN-PINNED do. cc gets the
-\ harness's environment: a compiler driver finds its linker on PATH.
+\ Build tests/probe.c into the run's root with cc, in the harness's environment
+\ (gcc's collect2 finds ld on PATH); the run dies without cc, since no other
+\ suite covers what RUN-PROBE and RUN-PINNED do.
 : BUILD-PROBE ( -- )
-   s" cc" >LEN CC-BUF FIND-EXECUTABLE MATCH option
+   s" cc" CC-BUF FIND-EXECUTABLE MATCH option
       none OF s" tests/run.f: no cc on PATH to build tests/probe.c" 2 die ENDOF
-      some OF LEN>N ENDOF
+      some OF ENDOF
    ;MATCH {: ccu:n :}
    GT-ROOT HB-TARGET-MACOS? if s" probe.dylib" else s" probe.so" then
    PROBE-BUF PROBE-U JOIN!
    SOURCE-ROOT:CURRENT$ s" probe.c" REPO-BUF REPO-U JOIN!
-   PROC-ARGV-ENV-RESET PROC-ENV-INHERIT-MISSING
+   PROC-ARGV-RESET
    HB-TARGET-MACOS? if
-      s" -dynamiclib" >LEN PROC-ARGV+
+      s" -dynamiclib" PROC-ARGV+
    else
-      s" -shared" >LEN PROC-ARGV+  s" -fPIC" >LEN PROC-ARGV+
+      s" -shared" PROC-ARGV+  s" -fPIC" PROC-ARGV+
    then
-   s" -o" >LEN PROC-ARGV+
-   PROBE-BUF PROBE-U @ >LEN PROC-ARGV+
-   REPO-BUF REPO-U @ >LEN PROC-ARGV+
-   HB-TARGET-MACOS? 0= if s" -ldl" >LEN PROC-ARGV+ then
-   CC-BUF ccu >LEN -1 >FD -1 >FD -1 >FD PROC-RUN-ARGV-ENV-IO-RC MATCH result
+   s" -o" PROC-ARGV+
+   PROBE-BUF PROBE-U @ >str PROC-ARGV+
+   REPO-BUF REPO-U @ >str PROC-ARGV+
+   HB-TARGET-MACOS? 0= if s" -ldl" PROC-ARGV+ then
+   PROC-ENV-INHERIT-MISSING
+   CC-BUF ccu >str -1 >FD -1 >FD -1 >FD PROC-RUN-ARGV-ENV-IO-RC MATCH result
       ok OF drop ENDOF
       err OF drop s" tests/run.f: cc failed to build tests/probe.c" 2 die ENDOF
    ;MATCH ;
@@ -529,7 +519,7 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 \ Preload the probe into the next LAUNCH.
 : PRELOAD ( -- )
    HB-TARGET-MACOS? if s" DYLD_INSERT_LIBRARIES" else s" LD_PRELOAD" then
-   >LEN PROBE-BUF PROBE-U @ >LEN PROC-ENV+ ;
+   PROBE-BUF PROBE-U @ >str PROC-ENV+ ;
 
 public
 
@@ -539,20 +529,21 @@ public
 : START ( -- )
    SCRIPT-ARGC 1 <> if s" usage: hb --load tests/run.f -- bin/dot" 2 die then
    s" dots" GT-START
-   0 SCRIPT-ARGV$ {: a:ptr u:n :}
-   u 0 > a c@ [char] / = and if
-      a u DOT-BUF PATH-CAP DOT-U COPY!
+   0 SCRIPT-ARGV$ {: a:str :}
+   a STR:len 0 > a STR:data c@ [char] / = and if
+      a DOT-BUF PATH-CAP >str DOT-U COPY!
    else
-      SOURCE-ROOT:CWD$ a u DOT-BUF DOT-U JOIN!
+      SOURCE-ROOT:CWD$ a DOT-BUF DOT-U JOIN!
    then
-   DOT-BUF DOT-U @ FS:FILE? 0= if s" tests/run.f: no dot binary at the argument" 2 die then
+   DOT-BUF DOT-U @ >str FS:FILE? 0= if s" tests/run.f: no dot binary at the argument" 2 die then
    SOURCE-ROOT:CURRENT$ s" limit.f" LIMIT-BUF LIMIT-U JOIN!
-   LIMIT-BUF LIMIT-U @ FS:FILE? 0= if s" tests/run.f: no tests/limit.f beside it" 2 die then
+   LIMIT-BUF LIMIT-U @ >str FS:FILE? 0= if s" tests/run.f: no tests/limit.f beside it" 2 die then
    BUILD-PROBE
    UMASK SET-UMASK drop
    TEXT 256 BUF:N>BLEN BUF:INIT
    SNAP 4096 BUF:N>BLEN BUF:INIT
-   MASKED 4096 BUF:N>BLEN BUF:INIT ;
+   MASKED 4096 BUF:N>BLEN BUF:INIT
+   REL 256 BUF:N>BLEN BUF:INIT ;
 
 \ The report: exit 0 when every case passed, else 2 keeping the root.
 : FINISH ( -- )
@@ -562,21 +553,21 @@ public
    then
    GT-REPORT ;
 
-: SECTION ( ptr u8 n -- )
-   SECTION-BUF NAME-CAP SECTION-U COPY! ;
+: SECTION ( str -- )
+   SECTION-BUF NAME-CAP >str SECTION-U COPY! ;
 
 \ Seed `.dots/<path>` with the bytes.
-: PUT ( ptr u8 n ptr u8 n -- ) {: path:ptr pathu:n a:ptr u:n :}
-   path pathu DOTS$ PARENTS
-   path pathu DOTS$ a u FS:WRITE-ALL ;
+: PUT ( str str -- ) {: path:str a:str :}
+   path DOTS$ PARENTS
+   path DOTS$ a FS:WRITE-ALL ;
 
 \ Seed `.dots/<path>` as a symlink to the target.
-: LINK ( ptr u8 n ptr u8 n -- ) {: target:ptr targetu:n path:ptr pathu:n :}
-   path pathu DOTS$ PARENTS
-   target targetu path pathu DOTS$ FS:MAKE-SYMLINK ;
+: LINK ( str str -- ) {: target:str path:str :}
+   path DOTS$ PARENTS
+   target path DOTS$ FS:MAKE-SYMLINK ;
 
 \ Make `.dots/<path>` a named pipe.
-: PUT-FIFO ( ptr u8 n -- )
+: PUT-FIFO ( str -- )
    DOTS$ FS:>PATHZ FIFO-MODE MKFIFO-CALL 0<> if E-FS-IO throw then ;
 
 \ Bits for MODE: READ-ONLY refuses new entries in a directory, WRITABLE
@@ -585,39 +576,40 @@ $16D constant READ-ONLY                 \ r-xr-xr-x
 $1ED constant WRITABLE                  \ rwxr-xr-x
 
 \ Set the permission bits of `.dots/<path>`; `.` is `.dots` itself.
-: MODE ( ptr u8 n n -- ) {: path:ptr pathu:n mode:n :}
-   path pathu DOTS$ mode FS:CHMOD-MODE ;
+: MODE ( str n -- ) {: path:str mode:n :}
+   path DOTS$ mode FS:CHMOD-MODE ;
 
 \ Remove the directory tree `.dots/<path>`.
-: RM-DIR ( ptr u8 n -- )
+: RM-DIR ( str -- )
    DOTS$ FS:REMOVE-TREE ;
 
 \ Seed a task file in the frontmatter dot writes.
-: PUT-ISSUE ( ptr u8 n ptr u8 n ptr u8 n n -- )
-   {: path:ptr pathu:n title:ptr titleu:n status:ptr statusu:n prio:n :}
+: PUT-ISSUE ( str str str n -- )
+   {: path:str title:str status:str prio:n :}
    TEXT BUF:CLEAR
-   s\" ---\ntitle: " TEXT B+ title titleu TEXT B+
-   s\" \nstatus: " TEXT B+ status statusu TEXT B+
+   s\" ---\ntitle: " TEXT B+ title TEXT B+
+   s\" \nstatus: " TEXT B+ status TEXT B+
    s\" \npriority: " TEXT B+ SB-RESET prio FMT:SB-INT SB$ TEXT B+
    s\" \ncreated-at: 2026-01-01T00:00:00Z\n---\n" TEXT B+
-   path pathu TEXT B$ PUT ;
+   path TEXT B$ PUT ;
 
 \ A path beside `.dots` for a Habu fs word no seed covers.
 EXPORT FILE$
 
-\ A deep path, such as the 1015-byte `.dots/<255 a>/<255 b>/<255 c>/<236 d>/p.md`,
-\ would pass PATH-CAP joined to the store's absolute path, so FILE$ cannot
-\ form it. A case seeds it with the top folder `.dots/a`, `true MOVE-TOP`
-\ renames that to its long name, NAME-MAX `a`s, before dot runs, and
-\ `false MOVE-TOP` renames it back before the tree is read. TOP$ is the top
-\ folder, long or short; D-NAME is the 1015-byte path's last folder's length.
+\ A deep path, `.dots/<255 a>/`, MID-N folders of 255 bytes, `<236 z>/p.md`, is
+\ PATH-CAP - 8 bytes and would pass PATH-CAP joined to the store's absolute
+\ path, so FILE$ cannot form it. A case seeds it with the top folder
+\ `.dots/a`, `true MOVE-TOP` renames that to its long name, NAME-MAX `a`s,
+\ before dot runs, and `false MOVE-TOP` renames it back before the tree is
+\ read. TOP$ is the top
+\ folder, long or short; D-NAME is the deep path's last folder's length.
 255 constant NAME-MAX                   \ the longest name a folder can have
 236 constant D-NAME                     \ the deep path's last folder name
 create TOP BUF:HDR-BYTES allot          \ the deep path's top folder
 TOP 512 BUF:N>BLEN BUF:INIT
 create HELD BUF:HDR-BYTES allot         \ one store path while FILE$ forms another
 HELD 1024 BUF:N>BLEN BUF:INIT
-: TOP$ ( bool -- ptr u8 n ) {: long:bool :}
+: TOP$ ( bool -- str ) {: long:bool :}
    TOP BUF:CLEAR s" .dots/" TOP B+
    long if NAME-MAX else 1 then 0 ?do [char] a TOP BUF:APPEND-BYTE loop
    TOP B$ ;
@@ -627,18 +619,26 @@ HELD 1024 BUF:N>BLEN BUF:INIT
 
 create LONG BUF:HDR-BYTES allot         \ a long path, or the tree holding it
 LONG 1024 BUF:N>BLEN BUF:INIT
-: L+ ( ptr u8 n -- ) BUF:N>BLEN LONG BUF:APPEND-SPAN ;
-: L$ ( -- ptr u8 n ) LONG BUF:SPAN$ BUF:BLEN>N ;
+: L+ ( str -- ) str> BUF:N>BLEN LONG BUF:APPEND-SPAN ;
+: L$ ( -- str ) LONG BUF:SPAN$ BUF:BLEN>N >str ;
 : L-BYTES ( n n -- ) {: c:n k:n :} k 0 ?do c LONG BUF:APPEND-BYTE loop ;
+\ Append k folders of NAME-MAX bytes, `<255 x>/<255 y>/<255 x>/...`, joined by
+\ `/`; their letters sort after `t.md`.
+: MIDS+ ( n -- ) {: k:n :}
+   k 0 ?do i 0<> if s" /" L+ then [char] x i 1 and + NAME-MAX L-BYTES loop ;
 \ Append `<255 x's>/<255 y's>`, a folder 511 bytes below its root.
-: DEEP+ ( -- ) [char] x NAME-MAX L-BYTES s" /" L+ [char] y NAME-MAX L-BYTES ;
-\ Append `<255 b>/<255 c>/<n d>`, a deep parent's folders below the top.
-: BCD+ ( n -- ) {: du:n :}
-   [char] b NAME-MAX L-BYTES s" /" L+ [char] c NAME-MAX L-BYTES
-   s" /" L+ [char] d du L-BYTES ;
+: DEEP+ ( -- ) 2 MIDS+ ;
+PATH-CAP 511 - 256 / constant MID-N     \ the deep path's 255-byte folders below the top
+\ Append a deep parent's folders below the top, MID-N of them and `<n z>`.
+: DEEP-PARENT+ ( n -- ) {: du:n :}
+   MID-N MIDS+ s" /" L+ [char] z du L-BYTES ;
+\ Append the tree line `d <dir><folders>` of each of the first 1 to MID-N of
+\ the folders DEEP-PARENT+ appends below dir.
+: MID-LINES+ ( str -- ) {: dir:str :}
+   MID-N 0 ?do s" d " L+ dir L+ i 1+ MIDS+ s\" \n" L+ loop ;
 
 \ Start bin/dot in the store with the |-separated arguments.
-: SPAWN ( ptr u8 n -- pid )
+: SPAWN ( str -- pid )
    DOT-ARGV s" out" OPEN-OUT LAUNCH ;
 
 \ Wait for the child, at most RUN-MS, and keep its rc.
@@ -658,77 +658,77 @@ LONG 1024 BUF:N>BLEN BUF:INIT
    ;MATCH
    o PROCESS:ENDING>DEADLINE-RC RC>N RC ! ;
 
-: RUN ( ptr u8 n -- )
+: RUN ( str -- )
    SPAWN WAIT ;
 
 \ RUN under tests/limit.f, run by this hb.
-: RUN-LIMITED ( ptr u8 n -- )
+: RUN-LIMITED ( str -- )
    PROC-ARGV-ENV-RESET
-   s" --load" >LEN PROC-ARGV+
-   LIMIT-BUF LIMIT-U @ >LEN PROC-ARGV+
-   s" --" >LEN PROC-ARGV+
-   DOT-BUF DOT-U @ >LEN PROC-ARGV+
+   s" --load" PROC-ARGV+
+   LIMIT-BUF LIMIT-U @ >str PROC-ARGV+
+   s" --" PROC-ARGV+
+   DOT-BUF DOT-U @ >str PROC-ARGV+
    ARGV+
-   ENGINE-ID:PATH$ s" out" OPEN-OUT LAUNCH WAIT ;
+   ENGINE-ID:OWN-PATH s" out" OPEN-OUT LAUNCH WAIT ;
 
 \ RUN with tests/probe.c preloaded: dot's no-replace rename to a destination
 \ ending with dst fails with EACCES once the path `moved`, from the store, has
 \ moved.
-: RUN-PROBE ( ptr u8 n ptr u8 n ptr u8 n -- ) {: a:ptr u:n dst:ptr du:n moved:ptr mu:n :}
-   a u DOT-ARGV {: prog:ptr progu:n :}
+: RUN-PROBE ( str str str -- ) {: a:str dst:str moved:str :}
+   a DOT-ARGV {: prog:str :}
    PRELOAD
-   s" DOTS_PROBE_RENAME" >LEN dst du >LEN PROC-ENV+
-   s" DOTS_PROBE_MOVED" >LEN moved mu >LEN PROC-ENV+
-   prog progu s" out" OPEN-OUT LAUNCH WAIT ;
+   s" DOTS_PROBE_RENAME" dst PROC-ENV+
+   s" DOTS_PROBE_MOVED" moved PROC-ENV+
+   prog s" out" OPEN-OUT LAUNCH WAIT ;
 
 \ RUN with tests/probe.c preloaded and the random bytes pinned: add's id ends
 \ `-5eed1d00`.
-: RUN-PINNED ( ptr u8 n -- )
-   DOT-ARGV {: prog:ptr progu:n :}
+: RUN-PINNED ( str -- )
+   DOT-ARGV {: prog:str :}
    PRELOAD
-   s" DOTS_PROBE_RANDOM" >LEN s" 5eed1d00" >LEN PROC-ENV+
-   prog progu s" out" OPEN-OUT LAUNCH WAIT ;
+   s" DOTS_PROBE_RANDOM" s" 5eed1d00" PROC-ENV+
+   prog s" out" OPEN-OUT LAUNCH WAIT ;
 
 \ RUN with PATH the empty directory `no-git` beside `.dots`: dot finds no git.
-: RUN-NO-GIT ( ptr u8 n -- )
-   DOT-ARGV {: prog:ptr progu:n :}
+: RUN-NO-GIT ( str -- )
+   DOT-ARGV {: prog:str :}
    s" no-git" FILE$ FS:MAKE-DIRS
-   s" PATH" >LEN s" no-git" FILE$ >LEN PROC-ENV+
-   prog progu s" out" OPEN-OUT LAUNCH-PATHED WAIT ;
+   s" PATH" s" no-git" FILE$ PROC-ENV+
+   prog s" out" OPEN-OUT LAUNCH-PATHED WAIT ;
 
 \ Run git in the store with the |-separated arguments as RUN runs dot.
-: GIT ( ptr u8 n -- ) {: a:ptr u:n :}
-   s" git" >LEN GIT-BUF RESOLVE-EXECUTABLE LEN>N {: gu:n :}
+: GIT ( str -- ) {: a:str :}
+   s" git" GIT-BUF RESOLVE-EXECUTABLE {: gu:n :}
    PROC-ARGV-ENV-RESET
-   a u ARGV+
-   GIT-BUF gu s" out" OPEN-OUT LAUNCH WAIT ;
+   a ARGV+
+   GIT-BUF gu >str s" out" OPEN-OUT LAUNCH WAIT ;
 
 \ Run `hb --load <script> -- <main.f>` in the store as RUN runs bin/dot, the
 \ script a path from the repository root: a probe that loads dot's source.
-: RUN-HB ( ptr u8 n -- ) {: a:ptr u:n :}
+: RUN-HB ( str -- ) {: a:str :}
    PROC-ARGV-ENV-RESET
-   s" --load" >LEN PROC-ARGV+
-   a u REPO$ >LEN PROC-ARGV+
-   s" --" >LEN PROC-ARGV+
-   s" main.f" REPO$ >LEN PROC-ARGV+
-   s" hb" >LEN HB-BUF RESOLVE-EXECUTABLE LEN>N {: hbu:n :}
-   HB-BUF hbu s" out" OPEN-OUT LAUNCH WAIT ;
+   s" --load" PROC-ARGV+
+   a REPO$ PROC-ARGV+
+   s" --" PROC-ARGV+
+   s" main.f" REPO$ PROC-ARGV+
+   s" hb" HB-BUF RESOLVE-EXECUTABLE {: hbu:n :}
+   HB-BUF hbu >str s" out" OPEN-OUT LAUNCH WAIT ;
 
 private
 
 \ Run bin/dot with its stdout a pipe the harness reads at most chunk bytes at a
 \ time into `out`, closing its end after max bytes, or at EOF when max is -1.
-: READ-PIPE ( ptr u8 n n n -- ) {: a:ptr u:n chunk:n max:n :}
+: READ-PIPE ( str n n -- ) {: a:str chunk:n max:n :}
    chunk 1 < chunk CHUNK-CAP > or if E-STR-CAPACITY throw then
    FD:PIPE-PAIR {: rd:fd wr:fd :}
    rd FD:FD-CLOEXEC!
-   a u DOT-ARGV wr FD>N LAUNCH {: pid:pid :}
+   a DOT-ARGV wr FD>N LAUNCH {: pid:pid :}
    TEXT BUF:CLEAR
    0 begin {: total:n :}
       max 0 < if chunk else max total - chunk min then {: want:n :}
-      want 0 > if rd FD>N CHUNK want read else 0 then {: got:n :}
+      want 0 > if rd FD>N CHUNK want SPAN:MAKE read else 0 then {: got:n :}
       got 0 < if E-FS-IO throw then
-      CHUNK got TEXT B+
+      CHUNK got >str TEXT B+
       total got +  got 0=
    until drop
    rd FD>N CLOSE
@@ -738,28 +738,28 @@ private
 public
 
 \ Run bin/dot with fd 1 closed.
-: RUN-CLOSED ( ptr u8 n -- )
+: RUN-CLOSED ( str -- )
    DOT-ARGV -1 LAUNCH WAIT ;
 
 \ Run bin/dot with its stdout a pipe whose read end is already closed.
-: RUN-BROKEN ( ptr u8 n -- ) {: a:ptr u:n :}
+: RUN-BROKEN ( str -- ) {: a:str :}
    FD:PIPE-PAIR {: rd:fd wr:fd :}
    rd FD>N CLOSE
-   a u DOT-ARGV wr FD>N LAUNCH WAIT ;
+   a DOT-ARGV wr FD>N LAUNCH WAIT ;
 
 \ Run bin/dot with its stdout /dev/null opened read-only.
-: RUN-READONLY ( ptr u8 n -- )
+: RUN-READONLY ( str -- )
    DOT-ARGV OPEN-NULL LAUNCH WAIT ;
 
 \ Run bin/dot with its stdout a pipe the harness reads chunk bytes at a time
 \ to EOF, keeping the bytes in `out`.
-: RUN-PIPE ( ptr u8 n n -- )
+: RUN-PIPE ( str n -- )
    -1 READ-PIPE ;
 
 \ Run bin/dot with its stdout a pipe the harness closes after reading n bytes,
 \ which `out` keeps.
-: RUN-HANGUP ( ptr u8 n n -- ) {: a:ptr u:n max:n :}
-   a u CHUNK-CAP max READ-PIPE ;
+: RUN-HANGUP ( str n -- ) {: a:str max:n :}
+   a CHUNK-CAP max READ-PIPE ;
 
 \ Later SPAWNs, RUNs and checks use `out-<n>` and `err-<n>`; -1 restores `out`
 \ and `err`, as each case starts.
@@ -788,19 +788,19 @@ public
    LOCK-FD @ CLOSE -1 LOCK-FD ! ;
 
 \ Capture the id add printed on its first stdout line as the letter's id.
-: SAVE-ID ( ptr u8 n -- ) {: la:ptr lu:n :}
-   FIRST-LINE$ LINE-ID la lu KEEP-ID ;
+: SAVE-ID ( str -- ) {: la:str :}
+   FIRST-LINE$ LINE-ID la KEEP-ID ;
 
 \ Capture the rest of the first stdout line after the marker as the letter's id.
-: SAVE-AFTER ( ptr u8 n ptr u8 n -- ) {: m:ptr mu:n la:ptr lu:n :}
-   FIRST-LINE$ {: line:ptr lineu:n :}
-   line lineu m mu STARTS-WITH? if
-      line mu + lineu mu - la lu KEEP-ID
-   else line 0 la lu KEEP-ID then ;
+: SAVE-AFTER ( str str -- ) {: m:str la:str :}
+   FIRST-LINE$ {: line:str :}
+   line m STR:STARTS-WITH? if
+      line STR:data m STR:len + line STR:len m STR:len - >str la KEEP-ID
+   else line STR:data 0 >str la KEEP-ID then ;
 
 \ Run the case's word on a fresh store, then print PASS or FAIL with its name.
-: DOT-CASE ( ptr u8 n [ -- ] -- ) {: a:ptr u:n body :}
-   a u CASE-BUF NAME-CAP CASE-U COPY!
+: DOT-CASE ( str [ -- ] -- ) {: a:str body :}
+   a CASE-BUF NAME-CAP >str CASE-U COPY!
    GT-ROOT CASE$ STORE-BUF STORE-U JOIN!
    STORE$ FS:EXISTS? if s" tests: two cases are named " type CASE$ type cr s" tests: duplicate case" 2 die then
    s" .dots/archive" FILE$ FS:MAKE-DIRS
@@ -817,40 +817,49 @@ public
 
 \ ---- the checks -----------------------------------------------------------------
 
+\ A failed comparison prints both texts after the runner's failure record.
+: CHECK$ ( str str str -- )
+   {: got:str want:str name:str :}
+   got want STR:= 0= if
+      name GT-FAIL+
+      s" runner: expected string:" type cr want type cr
+      s" got string:" type cr got type cr
+   then ;
+
 : RC= ( n -- )
    RC @ swap s" rc" LABEL GT-CHECK-N ;
 
-: OUT= ( ptr u8 n -- ) {: want:ptr wantu:n :}
-   s" out" STREAM$ READ-FILE MASK want wantu s" stdout" LABEL GT-CHECK$ ;
+: OUT= ( str -- ) {: want:str :}
+   s" out" STREAM$ READ-FILE MASK want s" stdout" LABEL CHECK$ ;
 
-: ERR= ( ptr u8 n -- ) {: want:ptr wantu:n :}
-   s" err" STREAM$ READ-FILE MASK want wantu s" stderr" LABEL GT-CHECK$ ;
+: ERR= ( str -- ) {: want:str :}
+   s" err" STREAM$ READ-FILE MASK want s" stderr" LABEL CHECK$ ;
 
-: TREE= ( ptr u8 n -- ) {: want:ptr wantu:n :}
-   TREE$ MASK want wantu s" tree" LABEL GT-CHECK$ ;
+: TREE= ( str -- ) {: want:str :}
+   TREE$ MASK want s" tree" LABEL CHECK$ ;
 
 \ The letter's captured id is the text, `<hex>` standing for its random part.
-: ID= ( ptr u8 n ptr u8 n -- ) {: la:ptr lu:n want:ptr wantu:n :}
-   la lu LETTER ID$ {: id:ptr idu:n :}
+: ID= ( str str -- ) {: la:str want:str :}
+   la LETTER ID$ {: id:str :}
    MASKED BUF:CLEAR
-   id idu HEX-TAIL? if
-      id idu HEX-U - MASKED B+ s" <hex>" MASKED B+
-   else id idu MASKED B+ then
-   MASKED B$ want wantu s" id-text" LABEL GT-CHECK$ ;
+   id HEX-TAIL? if
+      id str> HEX-U - >str MASKED B+ s" <hex>" MASKED B+
+   else id MASKED B+ then
+   MASKED B$ want s" id-text" LABEL CHECK$ ;
 
 \ The snapshot of a directory beside `.dots`, named as the store sees it.
-: DIR= ( ptr u8 n ptr u8 n -- ) {: a:ptr u:n want:ptr wantu:n :}
-   a u SNAP$ MASK want wantu s" dir" LABEL GT-CHECK$ ;
+: DIR= ( str str -- ) {: a:str want:str :}
+   a SNAP$ MASK want s" dir" LABEL CHECK$ ;
 
-: MODE= ( ptr u8 n n -- ) {: a:ptr u:n want:n :}
-   a u DOTS$ FS:STAT-MODE PERMISSIONS and want s" mode" LABEL GT-CHECK-N ;
+: MODE= ( str n -- ) {: a:str want:n :}
+   a DOTS$ FS:STAT-MODE PERMISSIONS and want s" mode" LABEL GT-CHECK-N ;
 
 \ `.dots/<a>` and `.dots/<b>` hold the same line under the prefix, unmasked:
 \ two times one command wrote.
-: SAME-LINE ( ptr u8 n ptr u8 n ptr u8 n -- ) {: a:ptr u:n b:ptr v:n p:ptr pu:n :}
-   a u DOTS$ READ-FILE p pu LINE-AT {: x:ptr xu:n :}
-   xu 0 > s" line" LABEL GT-CHECK
-   TEXT BUF:CLEAR x xu TEXT B+
-   b v DOTS$ READ-FILE p pu LINE-AT TEXT B$ s" same line" LABEL GT-CHECK$ ;
+: SAME-LINE ( str str str -- ) {: a:str b:str p:str :}
+   a DOTS$ READ-FILE p LINE-AT {: x:str :}
+   x STR:len 0 > s" line" LABEL GT-CHECK
+   TEXT BUF:CLEAR x TEXT B+
+   b DOTS$ READ-FILE p LINE-AT TEXT B$ s" same line" LABEL CHECK$ ;
 
 ;package

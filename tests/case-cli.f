@@ -1,13 +1,12 @@
 \ case-cli.f - invocation and diagnostics: help, version, command aliases, the
 \ no-argument ready listing, quick add, every usage diagnostic, option parsing
 \ and the writer lock. Each case is one `dot` command on its own store.
+require src/lib/fs-mutate.f
 require dot.f
 using DOT-T
 package DOT-CLI
 
-493 constant MODE-DIR                 \ octal 755
-
-: USAGE-TEXT ( -- ptr u8 n )
+: USAGE-TEXT ( -- str )
    s\" dots - Connect the dots
 
 Usage: dot [command] [options]
@@ -35,7 +34,7 @@ Examples:
   dot off dots-3 -r \"shipped\"
 " ;
 
-: FIND-USAGE-TEXT ( -- ptr u8 n )
+: FIND-USAGE-TEXT ( -- str )
    s\" Usage: dot find <query>
 
 Search all dots (open first, then archived).
@@ -47,7 +46,7 @@ Examples:
   dot find \"2026-01\"   Find dots from January 2026
 " ;
 
-: TREE-USAGE-TEXT ( -- ptr u8 n )
+: TREE-USAGE-TEXT ( -- str )
    s" Usage: dot tree [id]
 
 Show dot hierarchy.
@@ -590,6 +589,8 @@ s" slugify-extra-argument" ' SLUGIFY-EXTRA-ARGUMENT DOT-CASE
    s" " TREE=
 ;
 s" init-absent-jsonl" ' INIT-ABSENT-JSONL DOT-CASE
+
+493 constant MODE-DIR    \ rwxr-xr-x, the mode FS:MAKE-DIR gives a directory
 
 \ init reports an import path it cannot inspect, under a directory it may not
 \ search, as an I/O error before it creates anything. `.dots/../p` needs

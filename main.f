@@ -1,14 +1,18 @@
 \ Native, filesystem-compatible dots CLI for the full size comparison.
 require src/lib/error.f
 require src/lib/string.f
-require src/lib/span.f
 require src/lib/fs.f
 require src/lib/fs-mutate.f
 require src/lib/fs-list.f
 require src/lib/process-env.f
-require src/lib/json.f
+require src/lib/json/read.f
+require src/lib/json/write.f
+require src/lib/vector.f
+require src/lib/heap.f
+require src/lib/ffi-abi.f
+require src/lib/process-argv.f
+require src/lib/string-option.f
 require src/lib/decimal.f
-require src/lib/jsonl.f
 require src/lib/utf8-scalar.f
 require src/lib/fmt.f
 require abbrev.f
@@ -21,13 +25,6 @@ package DOT-READ
 1048576 constant ISSUE-MAX
 65536 constant CONFIG-MAX
 512 constant MAX-DEPTH
-
-\ A path's mode, or none when it cannot be statted; the L form does not
-\ follow a final symlink.
-: TRY-STAT-MODE ( ptr u8 n -- option<n> )
-   FS:TRY-STAT if FS:STAT-MODE@ OPTION:SOME else OPTION:NONE then ;
-: TRY-LSTAT-MODE ( ptr u8 n -- option<n> )
-   FS:TRY-LSTAT if FS:STAT-MODE@ OPTION:SOME else OPTION:NONE then ;
 
 0 constant F-ID
 1 constant F-TITLE
@@ -68,7 +65,7 @@ DYNAMIC-BUFFER BLOCK-BUF u8
 create PATHS MAX-DEPTH PATH-CAP * allot
 DYNAMIC-BUFFER SCAN-NAMES u8
 variable SCAN-NAMES-U
-create JSON-OUT-BUF BUF:HDR-BYTES allot
+TYPED-VARIABLE JSON-OUT ^VEC:vector<u8>
 TYPED-VARIABLE JSON-W JSON:writer
 variable CURRENT
 variable VALID
@@ -95,54 +92,55 @@ variable SCAN-FAMILY
 DYNAMIC-BUFFER ORDER n
 DYNAMIC-BUFFER SORT-BUF n
 
-: FAIL ( ptr u8 n -- ) 1 die ;
-: ?FAIL ( bool ptr u8 n -- ) rot if FAIL then 2drop ;
+: FAIL ( str -- ) 1 die ;
+: ?FAIL ( bool str -- ) swap if FAIL then drop ;
 : ?CAP-FAIL ( bool -- ) s" Capacity exceeded" ?FAIL ;
 \ The prefix goes to fd 2 as written, partial writes continued, and die ends
 \ the line with the id, so no buffer bounds a path the message names. die
 \ writes nothing for an empty span: an empty id leaves the prefix the message.
-: ISSUE-ERROR ( ptr u8 n ptr u8 n -- )
-   {: prefix:ptr pu:n id:ptr iu:n :}
-   iu 0= if prefix pu FAIL then
-   0 begin dup pu < while
+: ISSUE-ERROR ( str str -- )
+   {: prefix:str id:str :}
+   id STR:len 0= if prefix FAIL then
+   0 begin dup prefix STR:len < while
       {: at:n :}
-      2 prefix at + pu at - write {: written:n :}
-      written 0 <= if pu else at written + then
+      2 prefix STR:data at + prefix STR:len at - >str write
+      {: written:n :}
+      written 0 <= if prefix STR:len else at written + then
    repeat drop
-   id iu FAIL ;
-: ?ISSUE-ERROR ( bool ptr u8 n ptr u8 n -- )
-   {: c:bool prefix:ptr pu:n id:ptr iu:n :}
-   c if prefix pu id iu ISSUE-ERROR then ;
+   id FAIL ;
+: ?ISSUE-ERROR ( bool str str -- )
+   {: c:bool prefix:str id:str :}
+   c if prefix id ISSUE-ERROR then ;
 : ?ARG-NOT-FOUND ( bool -- )
    if s" Issue not found: " 1 script-argv$ ISSUE-ERROR then ;
 
-: REC-CELL ( n n -- ptr n )
+: REC-CELL ( n n -- ^n )
    {: idx:n field:n :}
    idx REC-CELLS * field + RECORDS ;
-: FIELD$ ( n n -- ptr u8 n )
+: FIELD$ ( n n -- str )
    {: idx:n field:n :}
-   idx field 2 * REC-CELL @ ARENA idx field 2 * 1+ REC-CELL @ ;
-: FIELD! ( ptr u8 n n n -- )
-   {: a:ptr u:n idx:n field:n :}
+   idx field 2 * REC-CELL @ ARENA idx field 2 * 1+ REC-CELL @ >str ;
+: FIELD! ( str n n -- )
+   {: a:str idx:n field:n :}
    \ A field may be copied from this arena. Growth remaps it, so retain its
    \ offset and reacquire the source after reserve.
    ARENA-U @ 0 > if
-      a NULL-PTR BYTE-VIEW - {: addr:n :}
+      a STR:data NULL-PTR BYTE-VIEW - {: addr:n :}
       0 ARENA NULL-PTR BYTE-VIEW - {: base:n :}
       addr base >= addr base ARENA-U @ + < and if
          addr base - {: off:n :}
-         ARENA-U @ u + 1+ ARENA-RESERVE
+         ARENA-U @ a STR:len + 1+ ARENA-RESERVE
          ARENA-U @ idx field 2 * REC-CELL !
-         u idx field 2 * 1+ REC-CELL !
-         off ARENA ARENA-U @ ARENA u BYTE-COPY
-         ARENA-U @ u + ARENA-U ! exit
+         a STR:len idx field 2 * 1+ REC-CELL !
+         off ARENA ARENA-U @ ARENA a STR:len BYTE-COPY
+         ARENA-U @ a STR:len + ARENA-U ! exit
       then
    then
-   ARENA-U @ u + 1+ ARENA-RESERVE
+   ARENA-U @ a STR:len + 1+ ARENA-RESERVE
    ARENA-U @ idx field 2 * REC-CELL !
-   u idx field 2 * 1+ REC-CELL !
-   a ARENA-U @ ARENA u BYTE-COPY
-   ARENA-U @ u + ARENA-U ! ;
+   a STR:len idx field 2 * 1+ REC-CELL !
+   a STR:data ARENA-U @ ARENA a STR:len BYTE-COPY
+   ARENA-U @ a STR:len + ARENA-U ! ;
 : FIELD-EMPTY ( n n -- )
    {: idx:n field:n :}
    ARENA-U @ idx field 2 * REC-CELL !
@@ -156,9 +154,9 @@ DYNAMIC-BUFFER ID-HEADS n
 DYNAMIC-BUFFER ID-NEXT n
 variable ID-BUCKETS
 \ FNV-1a, its high half folded onto the low bits a power-of-two table masks.
-: STR-HASH ( ptr u8 n -- n )
-   {: a:ptr u:n :}
-   $CBF29CE484222325 u 0 ?do a i + c@ xor $100000001B3 * loop
+: STR-HASH ( str -- n )
+   {: a:str :}
+   $CBF29CE484222325 a STR:len 0 ?do a STR:data i + c@ xor $100000001B3 * loop
    dup 32 rshift xor ;
 : BUCKET ( n n -- n ) 1- and ;   \ hash, bucket count (a power of two)
 : ID-CHAIN ( n -- )
@@ -186,27 +184,27 @@ variable ID-BUCKETS
    {: prev:n :}
    idx ID-NEXT @ prev ID-NEXT ! ;
 \ The only writer of an existing record's id.
-: ID! ( ptr u8 n n -- )
-   {: a:ptr u:n idx:n :}
-   idx ID-UNLINK a u idx F-ID FIELD! idx ID-LINK ;
+: ID! ( str n -- )
+   {: a:str idx:n :}
+   idx ID-UNLINK a idx F-ID FIELD! idx ID-LINK ;
 \ Drop the last record.
 : POP-RECORD ( -- ) ISSUE-N @ 1- dup ID-UNLINK ISSUE-N ! ;
-: PATH-AT ( n -- ptr u8 ) PATH-CAP * PATHS + ;
-: PATH-JOIN ( ptr u8 n ptr u8 n ptr u8 -- n ) FS:JOIN-PATH ;
+: PATH-AT ( n -- ^u8 ) PATH-CAP * PATHS + ;
+: PATH-JOIN ( str str ^u8 -- n ) FS:JOIN-PATH ;
 \ A record's own folder is the directory of its path when that directory lies
 \ below the record's partition root and is named after it. The length of that
 \ directory in the path, or 0 without one.
 : OWN-FOLDER-U ( n -- n )
    {: idx:n :}
-   idx F-PATH FIELD$ {: path:ptr pu:n :}
-   pu path pu FS:BASENAME nip - 1- {: dir-u:n :}
-   idx F-ARCHIVED REC-CELL @ 0<> if s" .dots/archive" else s" .dots" then nip
-   dir-u >= if 0 exit then
-   path dir-u FS:BASENAME idx F-ID FIELD$ STR= if dir-u else 0 then ;
+   idx F-PATH FIELD$ {: path:str :}
+   path STR:len path FS:BASENAME STR:len - 1- {: dir-u:n :}
+   idx F-ARCHIVED REC-CELL @ 0<> if s" .dots/archive" else s" .dots" then
+   STR:len dir-u >= if 0 exit then
+   path STR:data dir-u >str FS:BASENAME idx F-ID FIELD$ STR:= if dir-u else 0 then ;
 : OWN-FOLDER? ( n -- bool ) OWN-FOLDER-U 0 > ;
-: NEXT-LINE ( ptr u8 n n -- ptr u8 n n bool ) 10 swap SPLIT-NEXT ;
+: NEXT-LINE ( str n -- str n bool ) 10 swap STR:SPLIT-NEXT ;
 
-: STATUS>DISPLAY ( n -- ptr u8 n )
+: STATUS>DISPLAY ( n -- str )
    dup 0 = if drop s" open" exit then
    dup 1 = if drop s" active" exit then
    drop s" done" ;
@@ -214,20 +212,20 @@ variable ID-BUCKETS
    dup 0 = if drop 111 exit then
    dup 1 = if drop 62 exit then
    drop 120 ;
-: PARSE-STATUS ( ptr u8 n -- n )
-   2dup s" open" STR= if 2drop 0 exit then
-   2dup s" active" STR= if 2drop 1 exit then
-   2dup s" closed" STR= if 2drop 2 exit then
-   2dup s" done" STR= if 2drop 2 exit then
-   2drop -1 ;
+: PARSE-STATUS ( str -- n )
+   dup s" open" STR:= if drop 0 exit then
+   dup s" active" STR:= if drop 1 exit then
+   dup s" closed" STR:= if drop 2 exit then
+   dup s" done" STR:= if drop 2 exit then
+   drop -1 ;
 
 \ Decode precisely the escape repertoire used by upstream scalar YAML.
-: DECODE ( ptr u8 n -- ptr u8 n )
-   {: a:ptr u:n :}
-   u 2 < if a u exit then
-   a c@ 34 <> a u 1- + c@ 34 <> or if a u exit then
-   a 1+ {: src:ptr :}
-   u 2 - {: size:n :}
+: DECODE ( str -- str )
+   {: a:str :}
+   a STR:len 2 < if a exit then
+   a STR:data c@ 34 <> a str> 1- + c@ 34 <> or if a exit then
+   a STR:data 1+ {: src:^ :}
+   a STR:len 2 - {: size:n :}
    0 DECODE-U !
    0 begin dup size < while
       {: at:n :}
@@ -249,112 +247,115 @@ variable ID-BUCKETS
          at 1+
       then
    repeat drop
-   src DECODE-U @ ;
-: QUOTED? ( ptr u8 n -- bool )
-   {: a:ptr u:n :}
-   u 2 < if false exit then
-   a c@ 34 = a u 1- + c@ 34 = and ;
-: TIMESTAMP-DECODE ( ptr u8 n -- ptr u8 n )
+   src DECODE-U @ >str ;
+: QUOTED? ( str -- bool )
+   {: a:str :}
+   a STR:len 2 < if false exit then
+   a STR:data c@ 34 = a str> 1- + c@ 34 = and ;
+: TIMESTAMP-DECODE ( str -- str )
    DECODE
-   begin 2dup QUOTED? while DECODE repeat ;
+   begin dup QUOTED? while DECODE repeat ;
 
-: BLOCK-ADD ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   BLOCK-U @ u + 1+ BLOCK-BUF-RESERVE
-   a BLOCK-U @ BLOCK-BUF u BYTE-COPY
-   10 BLOCK-U @ u + BLOCK-BUF c!
-   BLOCK-U @ u 1+ + BLOCK-U ! ;
+: BLOCK-ADD ( str -- )
+   {: a:str :}
+   BLOCK-U @ a STR:len + 1+ BLOCK-BUF-RESERVE
+   a STR:data BLOCK-U @ BLOCK-BUF a STR:len BYTE-COPY
+   10 BLOCK-U @ a STR:len + BLOCK-BUF c!
+   BLOCK-U @ a STR:len 1+ + BLOCK-U ! ;
 128 constant ID-MAX
-: VALID-ID? ( ptr u8 n -- bool )
-   {: a:ptr u:n :}
-   u 0= u ID-MAX > or if false exit then
-   a u s" ." STR= if false exit then
-   u 0 ?do
-      a i + c@ {: ch:n :}
+: VALID-ID? ( str -- bool )
+   {: a:str :}
+   a STR:len 0= a STR:len ID-MAX > or if false exit then
+   a s" ." STR:= if false exit then
+   a STR:len 0 ?do
+      a STR:data i + c@ {: ch:n :}
       ch 32 < ch 127 = or if false unloop exit then
       ch 47 = ch 92 = or ch 35 = or ch 58 = or if false unloop exit then
       ch 39 = ch 34 = or if false unloop exit then
-      ch 46 = i 1+ u < and if
-         a i 1+ + c@ 46 = if false unloop exit then
+      ch 46 = i 1+ a STR:len < and if
+         a STR:data i 1+ + c@ 46 = if false unloop exit then
       then
    loop true ;
 \ `archive` names the archive partition; existing records still read under VALID-ID?.
-: CREATABLE-ID? ( ptr u8 n -- bool )
-   2dup VALID-ID? 0= if 2drop false exit then
-   s" archive" STR= 0= ;
-: SET-SCALAR ( ptr u8 n ptr u8 n -- )
-   {: key:ptr ku:n raw:ptr ru:n :}
-   key ku s" created-at" STR= if raw ru TIMESTAMP-DECODE CURRENT @ F-CREATED FIELD! exit then
-   key ku s" closed-at" STR= if
-      raw ru TIMESTAMP-DECODE 2dup CURRENT @ F-CLOSED FIELD!
-      nip 0 > if 1 CURRENT @ F-CLOSED-PRESENT REC-CELL ! then exit
+: CREATABLE-ID? ( str -- bool )
+   dup VALID-ID? 0= if drop false exit then
+   s" archive" STR:= 0= ;
+: SET-SCALAR ( str str -- )
+   {: key:str raw:str :}
+   key s" created-at" STR:= if raw TIMESTAMP-DECODE CURRENT @ F-CREATED FIELD! exit then
+   key s" closed-at" STR:= if
+      raw TIMESTAMP-DECODE dup CURRENT @ F-CLOSED FIELD!
+      STR:len 0 > if 1 CURRENT @ F-CLOSED-PRESENT REC-CELL ! then exit
    then
-   raw ru DECODE {: val:ptr vu:n :}
-   key ku s" title" STR= if val vu CURRENT @ F-TITLE FIELD! exit then
-   key ku s" status" STR= if
-      val vu PARSE-STATUS dup -1 = if drop 2 VALID ! else CURRENT @ F-STATUS REC-CELL ! then exit
+   raw DECODE {: val:str :}
+   key s" title" STR:= if val CURRENT @ F-TITLE FIELD! exit then
+   key s" status" STR:= if
+      val PARSE-STATUS dup -1 = if drop 2 VALID ! else CURRENT @ F-STATUS REC-CELL ! then exit
    then
-   key ku s" priority" STR= if
-      val vu DECIMAL:EXACT MATCH option
+   key s" priority" STR:= if
+      val DECIMAL:EXACT MATCH option
          none OF 1 VALID ! ENDOF
          some OF CURRENT @ F-PRIORITY REC-CELL ! ENDOF
       ;MATCH exit
    then
-   key ku s" issue-type" STR= if val vu CURRENT @ F-TYPE FIELD! exit then
-   key ku s" assignee" STR= if
-      val vu CURRENT @ F-ASSIGNEE FIELD!
-      vu 0 > if 1 CURRENT @ F-ASSIGNEE-PRESENT REC-CELL ! then exit
+   key s" issue-type" STR:= if val CURRENT @ F-TYPE FIELD! exit then
+   key s" assignee" STR:= if
+      val CURRENT @ F-ASSIGNEE FIELD!
+      val STR:len 0 > if 1 CURRENT @ F-ASSIGNEE-PRESENT REC-CELL ! then exit
    then
-   key ku s" close-reason" STR= if
-      vu 0 > if
-         val vu CURRENT @ F-REASON FIELD!
+   key s" close-reason" STR:= if
+      val STR:len 0 > if
+         val CURRENT @ F-REASON FIELD!
          1 CURRENT @ F-REASON-PRESENT REC-CELL !
       else
          CURRENT @ F-REASON FIELD-EMPTY
          0 CURRENT @ F-REASON-PRESENT REC-CELL !
       then exit
    then
-   key ku s" blocks" STR= if 1 BLOCK-ON ! then ;
+   key s" blocks" STR:= if 1 BLOCK-ON ! then ;
 
-: TRIM-SPACES ( ptr u8 n -- ptr u8 n )
-   {: a:ptr u:n :}
+: TRIM-SPACES ( str -- str )
+   {: a:str :}
    0 begin
-      dup u < if a over + c@ 32 = else false then
+      dup a STR:len < if a STR:data over + c@ 32 = else false then
    while 1+
    repeat {: first:n :}
-   u begin
-      dup first > if a over 1- + c@ 32 = else false then
+   a STR:len begin
+      dup first > if a STR:data over 1- + c@ 32 = else false then
    while 1-
    repeat
-   first - a first + swap ;
+   first - a STR:data first + swap >str ;
 
-: PARSE-LINE ( ptr u8 n -- )
-   VALID @ 0<> if 2drop exit then
-   TRIM {: line:ptr lu:n :}
+: PARSE-LINE ( str -- )
+   VALID @ 0<> if drop exit then
+   STR:TRIM {: line:str :}
    BLOCK-ON @ 0<> if
-      line lu s" - " STARTS-WITH? if
-         line 2 + lu 2 - TRIM 2dup VALID-ID? 0= if 1 VALID ! then BLOCK-ADD exit
+      line s" - " STR:STARTS-WITH? if
+         line STR:data 2 + line STR:len 2 - >str STR:TRIM
+         dup VALID-ID? 0= if 1 VALID ! then BLOCK-ADD exit
       then
-      lu 0= if exit then
+      line STR:len 0= if exit then
       0 BLOCK-ON !
    then
-   line lu 58 INDEX-OF MATCH option
+   line 58 STR:INDEX-OF MATCH option
       none OF ENDOF
       some OF {: col:idx :}
-         line col IDX>N line col IDX>N 1+ + lu col IDX>N 1+ - TRIM-SPACES SET-SCALAR
+         line STR:data col IDX>N >str
+         line STR:data col IDX>N 1+ + line STR:len col IDX>N 1+ - >str
+         TRIM-SPACES SET-SCALAR
       ENDOF
    ;MATCH ;
 
 \ The frontmatter closes on its first line that is exactly `---`, or `---` and
 \ a CR. Return that line's offset and the offset past it.
-: DELIMITER? ( ptr u8 n -- bool )
-   2dup s" ---" STR= if 2drop true exit then
-   s\" ---\r" STR= ;
+: DELIMITER? ( str -- bool )
+   dup s" ---" STR:= if drop true exit then
+   s\" ---\r" STR:= ;
 : FRONT-END ( n -- n n bool )
    begin dup FILE-U @ < while
       {: at:n :}
-      FILE-BUF FILE-U @ at NEXT-LINE drop {: line:ptr lu:n next:n :}
-      line lu DELIMITER? if at next FILE-U @ min true exit then
+      FILE-BUF FILE-U @ >str at NEXT-LINE drop {: line:str next:n :}
+      line DELIMITER? if at next FILE-U @ min true exit then
       next
    repeat 0 false ;
 
@@ -363,35 +364,35 @@ variable ID-BUCKETS
    idx CURRENT !
    0 VALID ! 0 BLOCK-ON ! 0 BLOCK-U !
    1 idx F-ERROR REC-CELL !
-   idx F-PATH FIELD$ {: path:ptr pu:n :}
-   path pu [: 2dup FILE-BUF ISSUE-MAX FS:READ-ALL FILE-U ! ;] catch
-   dup E-FS-CAPACITY = s" Issue file too large: " path pu ?ISSUE-ERROR
-   dup 0<> if throw then drop 2drop
-   FILE-BUF FILE-U @ 0 NEXT-LINE {: head:ptr hu:n off:n more:bool :}
-   head hu s" ---" STR= 0= if exit then
+   idx F-PATH FIELD$ {: path:str :}
+   path [: dup FILE-BUF ISSUE-MAX FS:READ-ALL FILE-U ! ;] catch
+   dup E-FS-CAPACITY = s" Issue file too large: " path ?ISSUE-ERROR
+   dup 0<> if throw then drop drop
+   FILE-BUF FILE-U @ >str 0 NEXT-LINE {: head:str off:n more:bool :}
+   head s" ---" STR:= 0= if exit then
    more 0= if exit then
    off FRONT-END 0= if 2drop exit then {: endpos:n body:n :}
-   FILE-BUF body + FILE-U @ body - TRIM CURRENT @ F-DESC FIELD!
+   FILE-BUF body + FILE-U @ body - >str STR:TRIM CURRENT @ F-DESC FIELD!
    off begin dup endpos < while
       {: pos:n :}
-      FILE-BUF endpos pos NEXT-LINE drop {: line:ptr lu:n next:n :}
-      line lu PARSE-LINE
+      FILE-BUF endpos >str pos NEXT-LINE drop {: line:str next:n :}
+      line PARSE-LINE
       next
    repeat drop
    BLOCK-U @ 0 > if
-      0 BLOCK-BUF BLOCK-U @ CURRENT @ F-BLOCKS FIELD!
+      0 BLOCK-BUF BLOCK-U @ >str CURRENT @ F-BLOCKS FIELD!
    else CURRENT @ F-BLOCKS FIELD-EMPTY then
    VALID @ 0<> if VALID @ CURRENT @ F-ERROR REC-CELL ! exit then
-   CURRENT @ F-TITLE FIELD$ nip 0= if exit then
-   CURRENT @ F-CREATED FIELD$ nip 0= if exit then
+   CURRENT @ F-TITLE FIELD$ STR:len 0= if exit then
+   CURRENT @ F-CREATED FIELD$ STR:len 0= if exit then
    0 CURRENT @ F-ERROR REC-CELL ! ;
 
-: PARSE-FILE ( ptr u8 n ptr u8 n bool bool -- )
-   {: path:ptr pu:n id:ptr iu:n archived:bool child:bool :}
+: PARSE-FILE ( str str bool bool -- )
+   {: path:str id:str archived:bool child:bool :}
    ISSUE-N @ 1+ REC-CELLS * RECORDS-RESERVE
    ISSUE-N @ CURRENT !
-   id iu CURRENT @ F-ID FIELD!
-   path pu CURRENT @ F-PATH FIELD!
+   id CURRENT @ F-ID FIELD!
+   path CURRENT @ F-PATH FIELD!
    CURRENT @ F-TITLE FIELD-EMPTY
    CURRENT @ F-DESC FIELD-EMPTY
    CURRENT @ F-BLOCKS FIELD-EMPTY
@@ -416,92 +417,100 @@ variable ID-BUCKETS
    ISSUE-N @ 1+ ISSUE-N !
    CURRENT @ ID-LINK
    SCAN-KEYED @ 0= if CURRENT @ PARSE-RECORD then ;
-: FILE-ENTRY? ( ptr u8 n -- bool )
-   {: name:ptr u:n :}
-   u 3 < if false exit then
-   name u s" .md" ENDS-WITH? ;
+: FILE-ENTRY? ( str -- bool )
+   {: name:str :}
+   name STR:len 3 < if false exit then
+   name s" .md" STR:ENDS-WITH? ;
 
-: GATHER-SCAN-NAME ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   SCAN-NAMES-U @ u + 2 + SCAN-NAMES-RESERVE
-   u 256 mod SCAN-NAMES-U @ SCAN-NAMES c!
-   u 256 / SCAN-NAMES-U @ 1+ SCAN-NAMES c!
-   a SCAN-NAMES-U @ 2 + SCAN-NAMES u BYTE-COPY
-   SCAN-NAMES-U @ u 2 + + SCAN-NAMES-U ! ;
-: SCANNED-NAME ( n -- ptr u8 n n )
+: GATHER-SCAN-NAME ( str -- )
+   {: a:str :}
+   SCAN-NAMES-U @ a STR:len + 2 + SCAN-NAMES-RESERVE
+   a STR:len 256 mod SCAN-NAMES-U @ SCAN-NAMES c!
+   a STR:len 256 / SCAN-NAMES-U @ 1+ SCAN-NAMES c!
+   a STR:data SCAN-NAMES-U @ 2 + SCAN-NAMES a STR:len BYTE-COPY
+   SCAN-NAMES-U @ a STR:len 2 + + SCAN-NAMES-U ! ;
+: SCANNED-NAME ( n -- str n )
    {: at:n :}
    at SCAN-NAMES c@ at 1+ SCAN-NAMES c@ 256 * + {: size:n :}
-   at 2 + SCAN-NAMES size at size 2 + + ;
+   at 2 + SCAN-NAMES size >str at size 2 + + ;
 
-: SCAN-KEY+ ( ptr u8 n -- )
-   {: a:ptr u:n :}
+: SCAN-KEY+ ( str -- )
+   {: a:str :}
    SCAN-KEY-N @ 0 > if SCAN-KEY-N @ 1- SCAN-KEY-ENDS @ else 0 then {: start:n :}
-   start u + 1+ SCAN-KEY-BYTES-RESERVE
-   a start SCAN-KEY-BYTES u BYTE-COPY
+   start a STR:len + 1+ SCAN-KEY-BYTES-RESERVE
+   a STR:data start SCAN-KEY-BYTES a STR:len BYTE-COPY
    SCAN-KEY-N @ 1+ SCAN-KEY-ENDS-RESERVE
-   start u + SCAN-KEY-N @ SCAN-KEY-ENDS !
+   start a STR:len + SCAN-KEY-N @ SCAN-KEY-ENDS !
    1 SCAN-KEY-N +! ;
-: KEY-PREFIX? ( ptr u8 n -- bool )
-   {: a:ptr u:n :}
+: KEY-PREFIX? ( str -- bool )
+   {: a:str :}
    0 SCAN-KEY-N @ 0 ?do
       {: start:n :}
       i SCAN-KEY-ENDS @ {: end:n :}
-      a u start SCAN-KEY-BYTES end start - STARTS-WITH? if true unloop exit then
+      a start SCAN-KEY-BYTES end start - >str STR:STARTS-WITH?
+      if true unloop exit then
       end
    loop drop false ;
 \ Below is set under a directory a key starts and owner for a folder's own
 \ file. With SCAN-FAMILY these are kept: the descendants and the ancestors a
 \ status change reaches.
-: SCAN-KEEP? ( ptr u8 n bool bool -- bool )
-   {: id:ptr iu:n below:bool owner:bool :}
+: SCAN-KEEP? ( str bool bool -- bool )
+   {: id:str below:bool owner:bool :}
    SCAN-KEYED @ 0= below or if true exit then
    SCAN-FAMILY @ 0<> owner and if true exit then
-   id iu KEY-PREFIX? ;
+   id KEY-PREFIX? ;
+
+: TRY-LSTAT-MODE ( str -- option<n> )
+   FS:TRY-LSTAT if FS:STAT-MODE@ OPTION:SOME else OPTION:NONE then ;
+: TRY-STAT-MODE ( str -- option<n> )
+   FS:TRY-STAT if FS:STAT-MODE@ OPTION:SOME else OPTION:NONE then ;
 
 \ A separate names and path buffer per level permits recursive scans.
 : SCAN-DIR ( n n bool bool -- )
    {: depth:n plen:n archived:bool below:bool :}
    depth MAX-DEPTH 1- >= ?CAP-FAIL
-   depth PATH-AT {: path:ptr :}
+   depth PATH-AT {: path:^ :}
    \ A nested file named after its directory is that folder's own task, a child
    \ of the folder enclosing it below the top level; any other nested file is a
    \ child of its directory.
-   path plen FS:BASENAME {: dir:ptr du:n :}
+   path plen >str FS:BASENAME {: dir:str :}
    SCAN-NAMES-U @ {: begin-at:n :}
-   path plen [: GATHER-SCAN-NAME ;] FS-LIST:EACH
+   path plen >str [: GATHER-SCAN-NAME ;] FS-LIST:EACH
    SCAN-NAMES-U @ {: end-at:n :}
    begin-at begin dup end-at < while
       {: at:n :}
       at SCAN-NAMES c@ at 1+ SCAN-NAMES c@ 256 * + {: nu:n :}
-      at 2 + SCAN-NAMES {: name:ptr :}
+      at 2 + SCAN-NAMES {: name:^ :}
       at nu 2 + + {: next:n :}
-      name nu s" archive" STR= if
+      name nu >str s" archive" STR:= if
          next
       else
-         \ A path is bounded only by PATH-CAP.
+         \ A path is bounded only by Habu's PATH-CAP.
          plen nu + 1+ PATH-CAP > s" I/O error" ?FAIL
-         path plen name nu depth 1+ PATH-AT PATH-JOIN {: child-u:n :}
-         depth 1+ PATH-AT {: child:ptr :}
+         path plen >str name nu >str depth 1+ PATH-AT PATH-JOIN
+         {: child-u:n :}
+         depth 1+ PATH-AT {: child:^ :}
          \ One lstat types the entry: symlinks, other types and unstatable
          \ entries match neither branch and are skipped.
-         child child-u TRY-LSTAT-MODE MATCH option
+         child child-u >str TRY-LSTAT-MODE MATCH option
             none OF 0 ENDOF
             some OF FS:S-IFMT and ENDOF
          ;MATCH {: kind:n :}
-         kind FS:S-IFREG = name nu FILE-ENTRY? and if
-            name nu 3 - {: id:ptr iu:n :}
-            depth 0 > if dir du id iu STR= else false then {: owner:bool :}
+         kind FS:S-IFREG = name nu >str FILE-ENTRY? and if
+            name nu 3 - >str {: id:str :}
+            depth 0 > if dir id STR:= else false then {: owner:bool :}
             depth 0 > owner 0= and owner depth 1 > and or {: has-parent:bool :}
-            id iu below owner SCAN-KEEP? if
-               child child-u id iu archived has-parent PARSE-FILE
+            id below owner SCAN-KEEP? if
+               child child-u >str id archived has-parent PARSE-FILE
                has-parent if
-                  owner if path plen du - 1- FS:BASENAME else dir du then
+                  owner if path plen dir STR:len - 1- >str FS:BASENAME
+                  else dir then
                   CURRENT @ F-PARENT FIELD!
                then
             then
          else
             kind FS:S-IFDIR = if
-               SCAN-FAMILY @ 0<> if name nu KEY-PREFIX? else false then
+               SCAN-FAMILY @ 0<> if name nu >str KEY-PREFIX? else false then
                below or {: inner:bool :}
                depth 1+ child-u archived inner RECURSE
             then
@@ -517,12 +526,12 @@ variable ID-BUCKETS
    {: include-archive:bool :}
    0 ISSUE-N ! 0 ID-BUCKETS ! 0 ARENA-U ! 0 SCAN-NAMES-U !
    STORE? 0= if exit then
-   s" .dots" 0 PATH-AT swap BYTE-COPY
-   0 s" .dots" nip false false SCAN-DIR
+   s" .dots" str> 0 PATH-AT swap BYTE-COPY
+   0 s" .dots" STR:len false false SCAN-DIR
    include-archive if
       s" .dots/archive" FS:DIR? if
-         s" .dots/archive" 0 PATH-AT swap BYTE-COPY
-         0 s" .dots/archive" nip true false SCAN-DIR
+         s" .dots/archive" str> 0 PATH-AT swap BYTE-COPY
+         0 s" .dots/archive" STR:len true false SCAN-DIR
       then
    then ;
 : LOAD-TARGET ( n -- n )
@@ -535,18 +544,18 @@ variable ID-BUCKETS
 \ orders are total and the same on every filesystem.
 : ID-LESS? ( n n -- bool )
    {: a:n b:n :}
-   a F-ID FIELD$ b F-ID FIELD$ STR= if
-      a F-PATH FIELD$ b F-PATH FIELD$ STR< exit
+   a F-ID FIELD$ b F-ID FIELD$ STR:= if
+      a F-PATH FIELD$ b F-PATH FIELD$ STR:< exit
    then
-   a F-ID FIELD$ b F-ID FIELD$ STR< ;
+   a F-ID FIELD$ b F-ID FIELD$ STR:< ;
 \ Listing order: priority, then created-at bytewise, then id.
 : ISSUE-LESS? ( n n -- bool )
    {: a:n b:n :}
    a F-PRIORITY REC-CELL @ b F-PRIORITY REC-CELL @ <> if
       a F-PRIORITY REC-CELL @ b F-PRIORITY REC-CELL @ < exit
    then
-   a F-CREATED FIELD$ b F-CREATED FIELD$ STR= if a b ID-LESS? exit then
-   a F-CREATED FIELD$ b F-CREATED FIELD$ STR< ;
+   a F-CREATED FIELD$ b F-CREATED FIELD$ STR:= if a b ID-LESS? exit then
+   a F-CREATED FIELD$ b F-CREATED FIELD$ STR:< ;
 : TAKE-RIGHT? ( n n n [ n n -- bool ] -- bool )
    {: l:n r:n hi:n less :}
    r hi < if r ORDER @ l SORT-BUF @ less execute exit then
@@ -585,13 +594,13 @@ variable ID-BUCKETS
    1 begin dup ISSUE-N @ < while dup less MERGE-PASS 2 * repeat drop ;
 
 : BLOCKED? ( n -- bool )
-   F-BLOCKS FIELD$ {: a:ptr u:n :}
-   0 begin dup u < while
+   F-BLOCKS FIELD$ {: a:str :}
+   0 begin dup a STR:len < while
       {: at:n :}
-      a u at NEXT-LINE drop {: block:ptr bu:n next:n :}
+      a at NEXT-LINE drop {: block:str next:n :}
       ISSUE-N @ 0 ?do
          i F-ARCHIVED REC-CELL @ 0= i F-ERROR REC-CELL @ 0= and if
-            i F-ID FIELD$ block bu STR= if
+            i F-ID FIELD$ block STR:= if
                i F-STATUS REC-CELL @ 2 <> if true unloop exit then
             then
          then
@@ -610,35 +619,35 @@ variable ID-BUCKETS
    FILTER @ -1 <> if idx F-STATUS REC-CELL @ FILTER @ = exit then
    idx F-STATUS REC-CELL @ 2 <> ;
 
-: JSON-BYTES ( ptr JSON:writer ptr u8 n -- ptr JSON:writer )
-   {: w:ptr a:ptr u:n :}
-   a u UTF8:VALID? if w a u JSON:WRITE-STRING exit then
+: JSON-BYTES ( ^JSON:writer str -- ^JSON:writer )
+   {: w:^ a:str :}
+   a UTF8:VALID? if w a JSON:WRITE-STRING exit then
    w JSON:WRITE-ARRAY-START
-   u 0 ?do
+   a STR:len 0 ?do
       i 0<> if JSON:WRITE-COMMA then
-      a i + c@ JSON:WRITE-U
+      a STR:data i + c@ JSON:WRITE-U
    loop
    JSON:WRITE-ARRAY-END ;
-: JSON-FIELD-S ( ptr JSON:writer n n ptr u8 n -- ptr JSON:writer )
-   {: w:ptr idx:n field:n key:ptr ku:n :}
-   w key ku JSON:WRITE-KEY idx field FIELD$ JSON-BYTES ;
-: JSON-FIELD-OPT ( ptr JSON:writer n n ptr u8 n -- ptr JSON:writer )
-   {: w:ptr idx:n field:n key:ptr ku:n :}
+: JSON-FIELD-S ( ^JSON:writer n n str -- ^JSON:writer )
+   {: w:^ idx:n field:n key:str :}
+   w key JSON:WRITE-KEY idx field FIELD$ JSON-BYTES ;
+: JSON-FIELD-OPT ( ^JSON:writer n n str -- ^JSON:writer )
+   {: w:^ idx:n field:n key:str :}
    field F-CLOSED = if
-      idx F-CLOSED-PRESENT REC-CELL @ 0= if w key ku JSON:WRITE-FIELD-NULL exit then
+      idx F-CLOSED-PRESENT REC-CELL @ 0= if w key JSON:WRITE-FIELD-NULL exit then
    else
-      idx field FIELD$ nip 0= if w key ku JSON:WRITE-FIELD-NULL exit then
+      idx field FIELD$ STR:len 0= if w key JSON:WRITE-FIELD-NULL exit then
    then
-   w key ku JSON:WRITE-KEY idx field FIELD$ JSON-BYTES ;
-: JSON-FIELD-REASON ( ptr JSON:writer n -- ptr JSON:writer )
-   {: w:ptr idx:n :}
+   w key JSON:WRITE-KEY idx field FIELD$ JSON-BYTES ;
+: JSON-FIELD-REASON ( ^JSON:writer n -- ^JSON:writer )
+   {: w:^ idx:n :}
    idx F-REASON-PRESENT REC-CELL @ 0= if
       w s" close_reason" JSON:WRITE-FIELD-NULL
    else
       w s" close_reason" JSON:WRITE-KEY idx F-REASON FIELD$ JSON-BYTES
    then ;
-: JSON-ISSUE ( ptr JSON:writer n -- ptr JSON:writer )
-   {: w:ptr idx:n :}
+: JSON-ISSUE ( ^JSON:writer n -- ^JSON:writer )
+   {: w:^ idx:n :}
    w JSON:WRITE-OBJECT-START
    idx F-ID s" id" JSON-FIELD-S JSON:WRITE-COMMA
    idx F-TITLE s" title" JSON-FIELD-S JSON:WRITE-COMMA
@@ -650,6 +659,13 @@ variable ID-BUCKETS
    idx F-CLOSED s" closed_at" JSON-FIELD-OPT JSON:WRITE-COMMA
    idx JSON-FIELD-REASON
    JSON:WRITE-OBJECT-END ;
+\ The writer grows JSON-OUT, which JSON-PRINT prints and deletes.
+: JSON-OPEN ( -- ^JSON:writer )
+   HEAP:ALLOCATOR 0 [type] u8 VEC:NEW JSON-OUT !
+   JSON-W JSON-OUT @ JSON:OPEN ;
+: JSON-PRINT ( ^JSON:writer -- )
+   dup JSON:WRITTEN$ DOT-IO:PRINTLN JSON:CLOSE
+   JSON-OUT @ VEC:DELETE ;
 : PRINT-ISSUE ( n -- )
    {: idx:n :}
    s" [" DOT-IO:PRINT idx F-ID FIELD$ DOT-IO:PRINT s" ] " DOT-IO:PRINT
@@ -658,8 +674,7 @@ variable ID-BUCKETS
 : PRINT-LIST ( -- )
    ['] ISSUE-LESS? SORT-ISSUES
    USE-JSON @ 0<> if
-      JSON-OUT-BUF 1024 BUF:N>BLEN BUF:INIT
-      JSON-W JSON-OUT-BUF JSON:WRITE-OPEN-BUF JSON:WRITE-ARRAY-START
+      JSON-OPEN JSON:WRITE-ARRAY-START
       0 FIRST !
       ISSUE-N @ 0 ?do
          i ORDER @ SHOW-IN-LIST? if
@@ -668,31 +683,33 @@ variable ID-BUCKETS
             1 FIRST !
          then
       loop
-      JSON:WRITE-ARRAY-END dup JSON:WRITTEN$ DOT-IO:PRINTLN JSON:WRITE-CLOSE
-      JSON-OUT-BUF BUF:DISPOSE
+      JSON:WRITE-ARRAY-END JSON-PRINT
    else
       ISSUE-N @ 0 ?do i ORDER @ dup SHOW-IN-LIST? if PRINT-ISSUE else drop then loop
    then ;
 
-: CONTAINS-CI? ( ptr u8 n ptr u8 n -- bool )
-   {: a:ptr au:n q:ptr qu:n :}
-   qu au > if false exit then
-   qu 0= if true exit then
+: CONTAINS-CI? ( str str -- bool )
+   {: a:str q:str :}
+   q STR:len a STR:len > if false exit then
+   q STR:len 0= if true exit then
    \ Fold the first query byte once; compare the rest only where it matches.
-   q c@ ASCII-LOWER {: first:n :}
-   au qu - 1+ 0 ?do
-      a i + c@ ASCII-LOWER first = if
-         a i + 1+ qu 1- q 1+ qu 1- STR=CI if true unloop exit then
+   q STR:data c@ STR:ASCII-LOWER {: first:n :}
+   a STR:len q STR:len - 1+ 0 ?do
+      a STR:data i + c@ STR:ASCII-LOWER first = if
+         a STR:data i + 1+ q STR:len 1- >str
+         q STR:data 1+ q STR:len 1- >str
+         STR:=CI if true unloop exit then
       then
    loop false ;
+: QUERY$ ( -- str ) QUERY-A @ QUERY-U @ >str ;
 : MATCHES? ( n -- bool )
    {: idx:n :}
    idx F-ERROR REC-CELL @ 0<> if false exit then
-   idx F-TITLE FIELD$ QUERY-A @ QUERY-U @ CONTAINS-CI? if true exit then
-   idx F-DESC FIELD$ QUERY-A @ QUERY-U @ CONTAINS-CI? if true exit then
-   idx F-REASON FIELD$ QUERY-A @ QUERY-U @ CONTAINS-CI? if true exit then
-   idx F-CREATED FIELD$ QUERY-A @ QUERY-U @ CONTAINS-CI? if true exit then
-   idx F-CLOSED FIELD$ QUERY-A @ QUERY-U @ CONTAINS-CI? ;
+   idx F-TITLE FIELD$ QUERY$ CONTAINS-CI? if true exit then
+   idx F-DESC FIELD$ QUERY$ CONTAINS-CI? if true exit then
+   idx F-REASON FIELD$ QUERY$ CONTAINS-CI? if true exit then
+   idx F-CREATED FIELD$ QUERY$ CONTAINS-CI? if true exit then
+   idx F-CLOSED FIELD$ QUERY$ CONTAINS-CI? ;
 : PRINT-FIND ( -- )
    ['] ISSUE-LESS? SORT-ISSUES
    ISSUE-N @ 0 ?do
@@ -704,16 +721,16 @@ variable ID-BUCKETS
       idx F-STATUS REC-CELL @ 2 = if idx MATCHES? if idx PRINT-ISSUE then then
    loop ;
 
-: RESOLVE ( ptr u8 n -- n )
-   {: prefix:ptr pu:n :}
+: RESOLVE ( str -- n )
+   {: prefix:str :}
    -1 MATCH-I !
    ISSUE-N @ 0 ?do
-      i F-ID FIELD$ prefix pu STARTS-WITH? if
-         MATCH-I @ -1 <> s" Ambiguous ID: " prefix pu ?ISSUE-ERROR
+      i F-ID FIELD$ prefix STR:STARTS-WITH? if
+         MATCH-I @ -1 <> s" Ambiguous ID: " prefix ?ISSUE-ERROR
          i MATCH-I !
       then
    loop
-   MATCH-I @ -1 = s" Issue not found: " prefix pu ?ISSUE-ERROR
+   MATCH-I @ -1 = s" Issue not found: " prefix ?ISSUE-ERROR
    MATCH-I @ ;
 : CHECK-ERROR ( n -- )
    F-ERROR REC-CELL @ dup 2 = s" Invalid issue status" ?FAIL
@@ -725,14 +742,18 @@ variable ID-BUCKETS
    s" Title:    " DOT-IO:PRINT idx F-TITLE FIELD$ DOT-IO:PRINTLN
    s" Status:   " DOT-IO:PRINT idx F-STATUS REC-CELL @ STATUS>DISPLAY DOT-IO:PRINTLN
    s" Priority: " DOT-IO:PRINT idx F-PRIORITY REC-CELL @ DOT-IO:INT DOT-IO:NL
-   idx F-DESC FIELD$ dup 0<> if s" Desc:     " DOT-IO:PRINT DOT-IO:PRINTLN else 2drop then
+   idx F-DESC FIELD$ dup STR:len 0<> if
+      s" Desc:     " DOT-IO:PRINT DOT-IO:PRINTLN
+   else drop then
    s" Created:  " DOT-IO:PRINT idx F-CREATED FIELD$ DOT-IO:PRINTLN
-   idx F-CLOSED FIELD$ dup 0<> if s" Closed:   " DOT-IO:PRINT DOT-IO:PRINTLN else 2drop then
+   idx F-CLOSED FIELD$ dup STR:len 0<> if
+      s" Closed:   " DOT-IO:PRINT DOT-IO:PRINTLN
+   else drop then
    idx F-REASON-PRESENT REC-CELL @ 0<> if
       s" Reason:   " DOT-IO:PRINT idx F-REASON FIELD$ DOT-IO:PRINTLN
    then ;
 
-: ARG= ( ptr u8 n ptr u8 n -- bool ) STR= ;
+: ARG= ( str str -- bool ) STR:= ;
 : USAGE ( -- )
    s\" dots - Connect the dots\n\nUsage: dot [command] [options]\n\nCommands:\n  dot \"title\"                  Quick add a dot\n  dot add \"title\" [options]    Add a dot (-p priority, -d desc, -P parent, -a after)\n  dot ls [--status S] [--json] List dots\n  dot on <id>                  Start working (turn it on!)\n  dot off <id> [-r reason]     Complete (\"cross it off\")\n  dot rm <id>                  Remove a dot\n  dot show <id>                Show dot details\n  dot ready [--json]           Show unblocked dots\n  dot tree [id]                Show hierarchy (with id: includes closed children)\n  dot fix                      Repair orphan and legacy folders\n  dot find \"query\"             Search all dots (open first, then archived)\n  dot purge                    Delete archived dots\n  dot init                     Initialize .dots directory\n\nExamples:\n  dot \"Fix the bug\"\n  dot add \"Design API\" -p 1 -d \"REST endpoints\"\n  dot add \"Implement\" -P dots-1 -a dots-2\n  dot on dots-3\n  dot off dots-3 -r \"shipped\"\n" DOT-IO:PRINT ;
 : VERSION ( -- ) s" dots 0.6.4" DOT-IO:PRINTLN ;
@@ -741,13 +762,13 @@ variable ID-BUCKETS
 : PARSE-LIST-ARGS ( n -- )
    0 USE-JSON ! -1 FILTER ! 0 WANT-READY !
    script-argc swap ?do
-      i script-argv$ 2dup s" --json" ARG= if 2drop 1 USE-JSON ! else
-      2dup s" --status" ARG= if
-         2drop i 1+ script-argc < if
+      i script-argv$ dup s" --json" ARG= if drop 1 USE-JSON ! else
+      dup s" --status" ARG= if
+         drop i 1+ script-argc < if
             i 1+ script-argv$ PARSE-STATUS dup -1 =
             s" Invalid status: " i 1+ script-argv$ ?ISSUE-ERROR FILTER !
          then
-      else 2drop then then
+      else drop then then
    loop ;
 : PARSE-READY-ARGS ( -- )
    0 USE-JSON ! -1 FILTER ! 1 WANT-READY !
@@ -756,7 +777,7 @@ variable ID-BUCKETS
    loop ;
 : FIND-HELP? ( -- bool )
    script-argc 1 ?do
-      i script-argv$ 2dup s" --help" ARG= if 2drop true unloop exit then
+      i script-argv$ dup s" --help" ARG= if drop true unloop exit then
       s" -h" ARG= if true unloop exit then
    loop false ;
 
@@ -764,35 +785,36 @@ variable ID-BUCKETS
 DYNAMIC-BUFFER OUT-BUF u8
 variable OUT-U
 : OUT-RESET ( -- ) 0 OUT-U ! 1 OUT-BUF-RESERVE ;
-: OUT-APPEND ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   OUT-U @ u + 1+ OUT-BUF-RESERVE
-   a OUT-U @ OUT-BUF u BYTE-COPY
-   OUT-U @ u + OUT-U ! ;
+: OUT-APPEND ( str -- )
+   {: a:str :}
+   OUT-U @ a STR:len + 1+ OUT-BUF-RESERVE
+   a STR:data OUT-U @ OUT-BUF a STR:len BYTE-COPY
+   OUT-U @ a STR:len + OUT-U ! ;
 : OUT-CHAR ( n -- )
    OUT-U @ 2 + OUT-BUF-RESERVE
    OUT-U @ OUT-BUF c!
    1 OUT-U +! ;
 : OUT-NUM ( n -- )
    SB-RESET FMT:SB-INT SB$ OUT-APPEND ;
-: OUT$ ( -- ptr u8 n ) 0 OUT-BUF OUT-U @ ;
+: OUT$ ( -- str ) 0 OUT-BUF OUT-U @ >str ;
 
-: QUOTE-YAML? ( ptr u8 n -- bool )
-   {: a:ptr u:n :}
-   u 0= if true exit then
-   a c@ 32 = a c@ 9 = or a u 1- + c@ 32 = or a u 1- + c@ 9 = or
+: QUOTE-YAML? ( str -- bool )
+   {: a:str :}
+   a STR:len 0= if true exit then
+   a str> 1- + c@ {: last:n :}
+   a STR:data c@ 32 = a STR:data c@ 9 = or last 32 = or last 9 = or
    if true exit then
-   u 0 ?do
-      a i + c@ {: ch:n :}
+   a STR:len 0 ?do
+      a STR:data i + c@ {: ch:n :}
       ch 10 = ch 13 = or ch 58 = or ch 35 = or
       ch 34 = or ch 39 = or ch 92 = or if true unloop exit then
    loop false ;
-: OUT-YAML ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   a u QUOTE-YAML? 0= if a u OUT-APPEND exit then
+: OUT-YAML ( str -- )
+   {: a:str :}
+   a QUOTE-YAML? 0= if a OUT-APPEND exit then
    34 OUT-CHAR
-   u 0 ?do
-      a i + c@ {: ch:n :}
+   a STR:len 0 ?do
+      a STR:data i + c@ {: ch:n :}
       ch 34 = if 92 OUT-CHAR 34 OUT-CHAR else
       ch 92 = if 92 OUT-CHAR 92 OUT-CHAR else
       ch 10 = if 92 OUT-CHAR 110 OUT-CHAR else
@@ -801,25 +823,25 @@ variable OUT-U
          ch OUT-CHAR
       then then then then then
    loop 34 OUT-CHAR ;
-: OUT-FIELD ( n n ptr u8 n -- )
-   {: idx:n field:n key:ptr ku:n :}
-   key ku OUT-APPEND idx field FIELD$ OUT-YAML 10 OUT-CHAR ;
-: OUT-OPTIONAL ( n n ptr u8 n -- )
-   {: idx:n field:n key:ptr ku:n :}
+: OUT-FIELD ( n n str -- )
+   {: idx:n field:n key:str :}
+   key OUT-APPEND idx field FIELD$ OUT-YAML 10 OUT-CHAR ;
+: OUT-OPTIONAL ( n n str -- )
+   {: idx:n field:n key:str :}
    field F-ASSIGNEE = if
-      idx F-ASSIGNEE-PRESENT REC-CELL @ 0<> if idx field key ku OUT-FIELD then exit
+      idx F-ASSIGNEE-PRESENT REC-CELL @ 0<> if idx field key OUT-FIELD then exit
    then
    field F-CLOSED = if
-      idx F-CLOSED-PRESENT REC-CELL @ 0<> if idx field key ku OUT-FIELD then exit
+      idx F-CLOSED-PRESENT REC-CELL @ 0<> if idx field key OUT-FIELD then exit
    then
-   idx field FIELD$ nip 0 > if idx field key ku OUT-FIELD then ;
+   idx field FIELD$ STR:len 0 > if idx field key OUT-FIELD then ;
 : SERIALIZE ( n -- )
    {: idx:n :}
    OUT-RESET
    s" ---" OUT-APPEND 10 OUT-CHAR
    idx F-TITLE s" title: " OUT-FIELD
    s" status: " OUT-APPEND idx F-STATUS REC-CELL @ STATUS>DISPLAY
-   2dup s" done" STR= if 2drop s" closed" then OUT-APPEND 10 OUT-CHAR
+   dup s" done" STR:= if drop s" closed" then OUT-APPEND 10 OUT-CHAR
    s" priority: " OUT-APPEND idx F-PRIORITY REC-CELL @ OUT-NUM 10 OUT-CHAR
    idx F-TYPE s" issue-type: " OUT-FIELD
    idx F-ASSIGNEE s" assignee: " OUT-OPTIONAL
@@ -828,21 +850,21 @@ variable OUT-U
    idx F-REASON-PRESENT REC-CELL @ 0<> if
       idx F-REASON s" close-reason: " OUT-FIELD
    then
-   idx F-BLOCKS FIELD$ {: blocks:ptr bu:n :}
-   bu 0 > if
+   idx F-BLOCKS FIELD$ {: blocks:str :}
+   blocks STR:len 0 > if
       s" blocks:" OUT-APPEND
-      0 begin dup bu < while
+      0 begin dup blocks STR:len < while
          {: at:n :}
-         blocks bu at NEXT-LINE drop {: b:ptr bsz:n next:n :}
-         10 OUT-CHAR s"   - " OUT-APPEND b bsz OUT-APPEND
+         blocks at NEXT-LINE drop {: b:str next:n :}
+         10 OUT-CHAR s"   - " OUT-APPEND b OUT-APPEND
          next
       repeat drop
       10 OUT-CHAR
    then
    s" ---" OUT-APPEND 10 OUT-CHAR
-   idx F-DESC FIELD$ dup 0 > if
+   idx F-DESC FIELD$ dup STR:len 0 > if
       10 OUT-CHAR OUT-APPEND 10 OUT-CHAR
-   else 2drop then ;
+   else drop then ;
 PROCESS-SYMBOLS
 FUNCTION: FSYNC-CALL fsync ( n -- i32 ) ;FUNCTION
 2 constant FS-NO-ENTRY
@@ -851,35 +873,34 @@ FUNCTION: FSYNC-CALL fsync ( n -- i32 ) ;FUNCTION
 : FS-DIR-NOT-EMPTY ( -- n ) HB-TARGET-MACOS? if 66 else 39 then ;
 \ The errno a mutation of path failed with: a non-empty directory where it
 \ needs an empty one is named, any other cause is an I/O error.
-: ?FS-MUTATION-ERROR ( n ptr u8 n -- )
-   {: reason:n path:ptr pu:n :}
+: ?FS-MUTATION-ERROR ( n str -- )
+   {: reason:n path:str :}
    reason 0= if exit then
    reason FS-ACCESS-DENIED = s" Permission denied" ?FAIL
-   reason FS-DIR-NOT-EMPTY = s" Directory not empty: " path pu ?ISSUE-ERROR
+   reason FS-DIR-NOT-EMPTY = s" Directory not empty: " path ?ISSUE-ERROR
    E-FS-IO throw ;
 PROCESS-SYMBOLS
-FUNCTION: RENAME-CALL rename ( ptr u8 ptr u8 -- i32 ) ;FUNCTION
-FUNCTION: RENAME-X-CALL renamex_np ( ptr u8 ptr u8 n -- i32 ) ;FUNCTION
-FUNCTION: RENAME-AT2-CALL renameat2 ( n ptr u8 n ptr u8 n -- i32 ) ;FUNCTION
-FUNCTION: UNLINK-CALL unlink ( ptr u8 -- i32 ) ;FUNCTION
-FUNCTION: RMDIR-CALL rmdir ( ptr u8 -- i32 ) ;FUNCTION
+FUNCTION: RENAME-CALL rename ( ^u8 ^u8 -- i32 ) ;FUNCTION
+FUNCTION: RENAME-X-CALL renamex_np ( ^u8 ^u8 u32 -- i32 ) ;FUNCTION
+FUNCTION: RENAME-AT2-CALL renameat2 ( i32 ^u8 i32 ^u8 u32 -- i32 ) ;FUNCTION
+FUNCTION: UNLINK-CALL unlink ( ^u8 -- i32 ) ;FUNCTION
+FUNCTION: RMDIR-CALL rmdir ( ^u8 -- i32 ) ;FUNCTION
 : FS-CAUSE ( n -- n )
    0< if FFI:ERRNO dup 0= if drop -1 then exit then
    0 ;
-\ A rename's destination, NUL-ended; FS:>PATHZ holds its source.
-FS:PATHZ-CAP SPAN-BUFFER: DST-PATHZ
-: RENAME-CAUSE ( ptr u8 n ptr u8 n -- n )
-   {: src:ptr su:n dst:ptr du:n :}
-   src su FS:>PATHZ dst du DST-PATHZ FS:PATHZ-INTO RENAME-CALL FS-CAUSE ;
-: RENAME-ISSUE ( ptr u8 n ptr u8 n -- )
-   {: src:ptr su:n dst:ptr du:n :}
-   src su dst du RENAME-CAUSE dst du ?FS-MUTATION-ERROR ;
+PATH-CAP 1+ SPAN-BUFFER: PATHZ2
+: RENAME-CAUSE ( str str -- n )
+   {: src:str dst:str :}
+   src FS:>PATHZ dst PATHZ2 FS:PATHZ-INTO RENAME-CALL FS-CAUSE ;
+: RENAME-ISSUE ( str str -- )
+   {: src:str dst:str :}
+   src dst RENAME-CAUSE dst ?FS-MUTATION-ERROR ;
 \ macOS RENAME_EXCL is 4; Linux RENAME_NOREPLACE is 1 and AT_FDCWD is -100.
 \ Both calls refuse an occupied destination in the same rename operation.
-: RENAME-NOREPLACE-CAUSE ( ptr u8 n ptr u8 n -- n )
-   {: src:ptr su:n dst:ptr du:n :}
-   src su FS:>PATHZ {: src-z:ptr :}
-   dst du DST-PATHZ FS:PATHZ-INTO {: dst-z:ptr :}
+: RENAME-NOREPLACE-CAUSE ( str str -- n )
+   {: src:str dst:str :}
+   src FS:>PATHZ {: src-z:^ :}
+   dst PATHZ2 FS:PATHZ-INTO {: dst-z:^ :}
    HB-TARGET-MACOS? if
       src-z dst-z 4 RENAME-X-CALL FS-CAUSE
    else
@@ -887,24 +908,24 @@ FS:PATHZ-CAP SPAN-BUFFER: DST-PATHZ
          -100 src-z -100 dst-z 1 RENAME-AT2-CALL FS-CAUSE
       else E-FS-IO throw then
    then ;
-: RENAME-ISSUE-NOREPLACE ( ptr u8 n ptr u8 n -- )
-   {: src:ptr su:n dst:ptr du:n :}
-   src su dst du RENAME-NOREPLACE-CAUSE
+: RENAME-ISSUE-NOREPLACE ( str str -- )
+   {: src:str dst:str :}
+   src dst RENAME-NOREPLACE-CAUSE
    dup FS-EXISTS = over FS-DIR-NOT-EMPTY = or s" Issue already exists" ?FAIL
-   dst du ?FS-MUTATION-ERROR ;
-: REMOVE-ISSUE-FILE ( ptr u8 n -- )
-   {: path:ptr pu:n :}
-   path pu FS:>PATHZ UNLINK-CALL FS-CAUSE path pu ?FS-MUTATION-ERROR ;
-: REMOVE-ISSUE-DIR ( ptr u8 n -- )
-   {: path:ptr pu:n :}
-   path pu FS:>PATHZ RMDIR-CALL FS-CAUSE path pu ?FS-MUTATION-ERROR ;
+   dst ?FS-MUTATION-ERROR ;
+: REMOVE-ISSUE-FILE ( str -- )
+   {: path:str :}
+   path FS:>PATHZ UNLINK-CALL FS-CAUSE path ?FS-MUTATION-ERROR ;
+: REMOVE-ISSUE-DIR ( str -- )
+   {: path:str :}
+   path FS:>PATHZ RMDIR-CALL FS-CAUSE path ?FS-MUTATION-ERROR ;
 PROCESS-SYMBOLS
-FUNCTION: ACCESS-CALL access ( ptr u8 n -- i32 ) ;FUNCTION
-: PARENT-WRITABLE? ( ptr u8 n -- bool )
-   {: path:ptr pu:n :}
-   pu begin dup 0 > while
-      dup 1- path + c@ 47 = if
-         1- path swap FS:>PATHZ 2 ACCESS-CALL 0= exit
+FUNCTION: ACCESS-CALL access ( ^u8 i32 -- i32 ) ;FUNCTION
+: PARENT-WRITABLE? ( str -- bool )
+   {: path:str :}
+   path STR:len begin dup 0 > while
+      dup 1- path STR:data + c@ 47 = if
+         1- path STR:data swap >str FS:>PATHZ 2 ACCESS-CALL 0= exit
       then
       1-
    repeat drop
@@ -916,74 +937,74 @@ variable RESERVED-FD
 -91002 constant E-ISSUE-ISDIR
 -91003 constant E-ISSUE-TOO-LARGE
 \ The path an E-ISSUE-ISDIR or E-ISSUE-TOO-LARGE names. It reached a syscall,
-\ so it fits FS-PATH-CAP.
+\ so it fits PATH-CAP.
 create FAILED-PATH PATH-CAP allot
 variable FAILED-PATH-U
-: FAILED-PATH$ ( -- ptr u8 n ) FAILED-PATH FAILED-PATH-U @ ;
-: PATH-THROW ( ptr u8 n n -- )
-   {: path:ptr pu:n code:n :}
-   path FAILED-PATH pu BYTE-COPY pu FAILED-PATH-U !
+: FAILED-PATH$ ( -- str ) FAILED-PATH FAILED-PATH-U @ >str ;
+: PATH-THROW ( str n -- )
+   {: path:str code:n :}
+   path STR:data FAILED-PATH path STR:len BYTE-COPY path STR:len FAILED-PATH-U !
    code throw ;
-: TEMP-THROW ( n ptr u8 n n -- )
-   {: fd:n temp:ptr tu:n code:n :}
-   fd close temp tu FS:REMOVE-FILE code throw ;
-: RESERVE-STASH ( ptr u8 n -- ptr u8 n )
-   {: path:ptr pu:n :}
-   path pu FS:RESERVE-SIBLING {: temp:ptr tu:n fd:n :}
-   temp RESERVED-TEMP ! tu RESERVED-U ! fd RESERVED-FD !
-   path pu ;
-: RESERVE-ISSUE-SIBLING ( ptr u8 n -- ptr u8 n n )
-   {: path:ptr pu:n :}
-   path pu [: RESERVE-STASH ;] catch {: code:n :}
-   2drop
-   code 0= if RESERVED-TEMP @ RESERVED-U @ RESERVED-FD @ exit then
+: TEMP-THROW ( n str n -- )
+   {: fd:n temp:str code:n :}
+   fd close temp FS:REMOVE-FILE code throw ;
+: RESERVE-STASH ( str -- str )
+   {: path:str :}
+   path FS:RESERVE-SIBLING {: temp:str fd:n :}
+   temp STR:data RESERVED-TEMP ! temp STR:len RESERVED-U ! fd RESERVED-FD !
+   path ;
+: RESERVE-ISSUE-SIBLING ( str -- str n )
+   {: path:str :}
+   path [: RESERVE-STASH ;] catch {: code:n :}
+   drop
+   code 0= if RESERVED-TEMP @ RESERVED-U @ >str RESERVED-FD @ exit then
    code E-FS-OPEN = if
-      path pu PARENT-WRITABLE? 0= if
+      path PARENT-WRITABLE? 0= if
          FFI:ERRNO FS-ACCESS-DENIED = if E-ISSUE-PERMISSION throw then
       then
    then
    code throw ;
 \ Write src to a new temp beside path, synced and closed: the temp's path.
-: WRITE-TEMP ( ptr u8 n ptr u8 n -- ptr u8 n )
-   {: path:ptr pu:n src:ptr su:n :}
-   path pu RESERVE-ISSUE-SIBLING {: temp:ptr tu:n fd:n :}
-   0 begin dup su < while
+: WRITE-TEMP ( str str -- str )
+   {: path:str src:str :}
+   path RESERVE-ISSUE-SIBLING {: temp:str fd:n :}
+   0 begin dup src STR:len < while
       {: off:n :}
-      fd src off + su off - write {: count:n :}
-      count 0 <= if fd temp tu E-FS-IO TEMP-THROW then
+      fd src STR:data off + src STR:len off - >str write {: count:n :}
+      count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
-   fd FSYNC-CALL 0<> if fd temp tu E-FS-IO TEMP-THROW then
+   fd FSYNC-CALL 0<> if fd temp E-FS-IO TEMP-THROW then
    fd close
-   temp tu ;
+   temp ;
 \ A rename of the temp to path that failed for a nonzero reason removes the
 \ temp and throws the failure dot names.
-: ?RENAME-THROW ( ptr u8 n ptr u8 n n -- )
-   {: temp:ptr tu:n path:ptr pu:n reason:n :}
+: ?RENAME-THROW ( str str n -- )
+   {: temp:str path:str reason:n :}
    reason 0= if exit then
-   temp tu FS:REMOVE-FILE
-   path pu FS:DIR? if path pu E-ISSUE-ISDIR PATH-THROW then
+   temp FS:REMOVE-FILE
+   path FS:DIR? if path E-ISSUE-ISDIR PATH-THROW then
    reason FS-ACCESS-DENIED = if E-ISSUE-PERMISSION throw then
    E-FS-IO throw ;
-: WRITE-ATOMIC-THROW ( ptr u8 n ptr u8 n -- )
-   {: path:ptr pu:n src:ptr su:n :}
-   path pu src su WRITE-TEMP {: temp:ptr tu:n :}
-   temp tu path pu RENAME-CAUSE {: reason:n :}
-   temp tu path pu reason ?RENAME-THROW ;
+: WRITE-ATOMIC-THROW ( str str -- )
+   {: path:str src:str :}
+   path src WRITE-TEMP {: temp:str :}
+   temp path RENAME-CAUSE {: reason:n :}
+   temp path reason ?RENAME-THROW ;
 \ WRITE-ATOMIC-THROW for a file it creates: an entry at path ends dot.
-: CREATE-ATOMIC-THROW ( ptr u8 n ptr u8 n -- )
-   {: path:ptr pu:n src:ptr su:n :}
-   path pu src su WRITE-TEMP {: temp:ptr tu:n :}
-   temp tu path pu RENAME-NOREPLACE-CAUSE {: reason:n :}
-   reason FS-EXISTS = if temp tu FS:REMOVE-FILE s" Issue already exists" FAIL then
-   temp tu path pu reason ?RENAME-THROW ;
-\ MAKE-DIRS, a folder refused for lack of permission named as dot names one.
-\ Habu's mkdir leaves its errno for FFI:ERRNO after the E-FS-IO it throws.
-: MAKE-ISSUE-DIRS ( ptr u8 n -- )
-   [: 2dup FS:MAKE-DIRS ;] catch {: code:n :}
-   2drop
+: CREATE-ATOMIC-THROW ( str str -- )
+   {: path:str src:str :}
+   path src WRITE-TEMP {: temp:str :}
+   temp path RENAME-NOREPLACE-CAUSE {: reason:n :}
+   reason FS-EXISTS = if temp FS:REMOVE-FILE s" Issue already exists" FAIL then
+   temp path reason ?RENAME-THROW ;
+\ FS:MAKE-DIRS, a folder refused for lack of permission named as dot names one.
+\ FS:MAKE-DIRS leaves mkdir's errno for FS:ERRNO after the E-FS-IO it throws.
+: MAKE-ISSUE-DIRS ( str -- )
+   [: dup FS:MAKE-DIRS ;] catch {: code:n :}
+   drop
    code 0= if exit then
-   code E-FS-IO = FFI:ERRNO FS-ACCESS-DENIED = and if E-ISSUE-PERMISSION throw then
+   code E-FS-IO = FS:ERRNO FS-ACCESS-DENIED = and if E-ISSUE-PERMISSION throw then
    code throw ;
 \ Whether code is a failure of Habu's filesystem or directory listing words.
 : FS-FAILURE? ( n -- bool )
@@ -1006,11 +1027,11 @@ PTR-VARIABLE WRITE-PATH
 variable WRITE-PATH-U
 PTR-VARIABLE WRITE-SRC
 variable WRITE-SRC-U
-: WRITE-ATOMIC ( ptr u8 n ptr u8 n -- )
-   {: path:ptr pu:n src:ptr su:n :}
-   path WRITE-PATH ! pu WRITE-PATH-U !
-   src WRITE-SRC ! su WRITE-SRC-U !
-   [: WRITE-PATH @ WRITE-PATH-U @ WRITE-SRC @ WRITE-SRC-U @
+: WRITE-ATOMIC ( str str -- )
+   {: path:str src:str :}
+   path STR:data WRITE-PATH ! path STR:len WRITE-PATH-U !
+   src STR:data WRITE-SRC ! src STR:len WRITE-SRC-U !
+   [: WRITE-PATH @ WRITE-PATH-U @ >str WRITE-SRC @ WRITE-SRC-U @ >str
       WRITE-ATOMIC-THROW ;] catch
    dup 0<> if REPORT-FAILURE else drop then ;
 : SAVE-RECORD-THROW ( n -- )
@@ -1030,10 +1051,10 @@ variable WRITE-SRC-U
 
 \ Times are local; a new id ends in a secure 32-bit random suffix.
 PROCESS-SYMBOLS
-FUNCTION: GETTIME-CALL gettimeofday ( ptr u8 n -- i32 ) ;FUNCTION
-FUNCTION: LOCALTIME-CALL localtime_r ( ptr u8 ptr u8 -- ptr u8 ) ;FUNCTION
-FUNCTION: GETCWD-CALL getcwd ( ptr u8 n -- ptr u8 ) ;FUNCTION
-FUNCTION: RANDOM-CALL arc4random_buf ( ptr u8 n -- ) ;FUNCTION
+FUNCTION: GETTIME-CALL gettimeofday ( ^u8 addr -- i32 ) ;FUNCTION
+FUNCTION: LOCALTIME-CALL localtime_r ( ^u8 ^u8 -- ^u8 ) ;FUNCTION
+FUNCTION: GETCWD-CALL getcwd ( str -- ^u8 ) ;FUNCTION
+FUNCTION: RANDOM-CALL arc4random_buf ( str -- ) ;FUNCTION
 create TIMEVAL 16 allot
 create CALENDAR 64 allot
 create RANDOM-ROW 4 allot
@@ -1051,11 +1072,11 @@ variable CONFIG-U
 variable PREFIX-STORED                  \ 1: the config holds the prefix
 variable PAD-COPY
 
-: WORD32@ ( ptr u8 -- n )
-   {: a:ptr :}
+: WORD32@ ( ^u8 -- n )
+   {: a:^ :}
    a c@ a 1+ c@ 256 * + a 2 + c@ 65536 * +
    a 3 + c@ 16777216 * + ;
-: CELL64@ ( ptr u8 -- n ) CELL-VIEW @ ;
+: CELL64@ ( ^u8 -- n ) CELL-VIEW @ ;
 : SB-PAD ( n n -- )
    {: value:n width:n :}
    value 0 < if value FMT:SB-INT exit then
@@ -1065,7 +1086,7 @@ variable PAD-COPY
       PAD-COPY @ 10 / PAD-COPY !
    loop
    value FMT:SB-U ;
-: TIMESTAMP$ ( -- ptr u8 n )
+: TIMESTAMP$ ( -- str )
    TIMEVAL 0 GETTIME-CALL 0<> s" Invalid system time" ?FAIL
    TIMEVAL CALENDAR LOCALTIME-CALL NULL-PTR = s" Failed to read local time" ?FAIL
    CALENDAR 20 + WORD32@ 1900 + {: year:n :}
@@ -1085,33 +1106,33 @@ variable PAD-COPY
    offset abs 3600 mod 60 / 2 SB-PAD SB$ ;
 : HEX-CHAR ( n -- n )
    dup 10 < if 48 + else 87 + then ;
-: RANDOM-SUFFIX ( -- ptr u8 n )
-   RANDOM-ROW 4 RANDOM-CALL
+: RANDOM-SUFFIX ( -- str )
+   RANDOM-ROW 4 >str RANDOM-CALL
    SB-RESET
    4 0 ?do
       RANDOM-ROW i + c@ dup 16 / HEX-CHAR SB-APPEND-C
       16 mod HEX-CHAR SB-APPEND-C
    loop SB$ ;
 : CWD-LEN ( -- n )
-   CWD-ROW 4096 GETCWD-CALL NULL-PTR = s" I/O error" ?FAIL
+   CWD-ROW 4096 >str GETCWD-CALL NULL-PTR = s" I/O error" ?FAIL
    0 begin dup 4096 < while
       dup CWD-ROW + c@ 0= if exit then 1+
    repeat ;
-: PREFIX! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u 65536 > ?CAP-FAIL
-   a PREFIX-ROW u BYTE-COPY u PREFIX-U ! ;
-: PREFIX$ ( -- ptr u8 n ) PREFIX-ROW PREFIX-U @ ;
-: CONFIG-LATER? ( ptr u8 n n -- bool )
-   {: key:ptr ku:n start:n :}
+: PREFIX! ( str -- )
+   {: a:str :}
+   a STR:len 65536 > ?CAP-FAIL
+   a STR:data PREFIX-ROW a STR:len BYTE-COPY a STR:len PREFIX-U ! ;
+: PREFIX$ ( -- str ) PREFIX-ROW PREFIX-U @ >str ;
+: CONFIG-LATER? ( str n -- bool )
+   {: key:str start:n :}
    start begin dup CONFIG-U @ < while
       {: at:n :}
-      CONFIG-ROW CONFIG-U @ at NEXT-LINE drop {: line:ptr lu:n next:n :}
-      line lu 61 INDEX-OF MATCH option
+      CONFIG-ROW CONFIG-U @ >str at NEXT-LINE drop {: line:str next:n :}
+      line 61 STR:INDEX-OF MATCH option
          none OF ENDOF
          some OF
             IDX>N {: eq:n :}
-            line eq key ku STR= if true exit then
+            line STR:data eq >str key STR:= if true exit then
          ENDOF
       ;MATCH
       next
@@ -1131,19 +1152,19 @@ variable PAD-COPY
       CONFIG-U @ {: len:n :}
       0 begin dup len < while
          {: at:n :}
-         CONFIG-ROW len at NEXT-LINE drop {: line:ptr lu:n next:n :}
-         line lu s" prefix=" STARTS-WITH? if
-            line 7 + lu 7 - PREFIX! exit
+         CONFIG-ROW len >str at NEXT-LINE drop {: line:str next:n :}
+         line s" prefix=" STR:STARTS-WITH? if
+            line STR:data 7 + line STR:len 7 - >str PREFIX! exit
          then
          next
       repeat drop
    then
    0 PREFIX-STORED !
-   CWD-LEN CWD-ROW swap FS:BASENAME {: base:ptr size:n :}
-   size begin dup 0 > if base over 1- + c@ 45 = else false then while
+   CWD-LEN CWD-ROW swap >str FS:BASENAME {: base:str :}
+   base STR:len begin dup 0 > if base STR:data over 1- + c@ 45 = else false then while
       1-
    repeat {: trim:n :}
-   trim 0= if s" dot" PREFIX! else base trim PREFIX! then ;
+   trim 0= if s" dot" PREFIX! else base STR:data trim >str PREFIX! then ;
 \ add records a derived prefix, the only change it makes to the config: the
 \ other keys stay, a repeated key once with its last value. A symlinked config
 \ is read through and never replaced.
@@ -1153,20 +1174,20 @@ variable PAD-COPY
    OUT-RESET
    0 begin dup CONFIG-U @ < while
       {: at:n :}
-      CONFIG-ROW CONFIG-U @ at NEXT-LINE drop {: line:ptr lu:n next:n :}
-      line lu 61 INDEX-OF MATCH option
+      CONFIG-ROW CONFIG-U @ >str at NEXT-LINE drop {: line:str next:n :}
+      line 61 STR:INDEX-OF MATCH option
          none OF ENDOF
          some OF
             IDX>N {: eq:n :}
-            line eq next CONFIG-LATER? 0= if
-               line lu OUT-APPEND 10 OUT-CHAR
+            line STR:data eq >str next CONFIG-LATER? 0= if
+               line OUT-APPEND 10 OUT-CHAR
             then
          ENDOF
       ;MATCH
       next
    repeat drop
    s" prefix=" OUT-APPEND PREFIX$ OUT-APPEND 10 OUT-CHAR
-   OUT$ nip CONFIG-MAX > s" Config file too large: .dots/config" ?FAIL
+   OUT$ STR:len CONFIG-MAX > s" Config file too large: .dots/config" ?FAIL
    s" .dots/config" OUT$ WRITE-ATOMIC ;
 
 \ A slug ends at the last whole word within SLUG-CAP bytes, or at SLUG-CAP when
@@ -1177,58 +1198,72 @@ variable PAD-COPY
    ch 48 >= ch 57 <= and
    ch 65 >= ch 90 <= and or
    ch 97 >= ch 122 <= and or ;
-: APPEND-SLUG-WORD ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   SB$ nip 0 > if 45 SB-APPEND-C then
-   u 64 <= if
-      u 0 ?do a i + c@ ASCII-LOWER WORD-ROW i + c! loop
-      WORD-ROW u ABBREV SB-APPEND
+: APPEND-SLUG-WORD ( str -- )
+   {: a:str :}
+   SB$ STR:len 0 > if 45 SB-APPEND-C then
+   a STR:len 64 <= if
+      a STR:len 0 ?do a STR:data i + c@ STR:ASCII-LOWER WORD-ROW i + c! loop
+      WORD-ROW a STR:len >str ABBREV SB-APPEND
    else
-      u 0 ?do
-         a i + c@ ASCII-LOWER SB-APPEND-C
-         SB$ nip SLUG-CAP > if unloop exit then
+      a STR:len 0 ?do
+         a STR:data i + c@ STR:ASCII-LOWER SB-APPEND-C
+         SB$ STR:len SLUG-CAP > if unloop exit then
       loop
    then ;
-: SLUGIFY$ ( ptr u8 n -- ptr u8 n )
-   {: a:ptr u:n :}
+: SLUGIFY$ ( str -- str )
+   {: a:str :}
    SB-RESET -1 WORD-START ! 0 WORD-COUNT !
-   u 1+ 0 ?do
-      i u < if a i + c@ ALNUM? else false then {: alnum:bool :}
+   a STR:len 1+ 0 ?do
+      i a STR:len < if a STR:data i + c@ ALNUM? else false then {: alnum:bool :}
       alnum if
          WORD-START @ -1 = if i WORD-START ! then
       else
          WORD-START @ -1 <> if
-            a WORD-START @ + i WORD-START @ - APPEND-SLUG-WORD
+            a STR:data WORD-START @ + i WORD-START @ - >str APPEND-SLUG-WORD
             -1 WORD-START ! 1 WORD-COUNT +!
-            SB$ nip SLUG-CAP >= WORD-COUNT @ 3 >= or if leave then
+            SB$ STR:len SLUG-CAP >= WORD-COUNT @ 3 >= or if leave then
          then
       then
    loop
-   SB$ {: slug:ptr size:n :}
-   size SLUG-CAP > if
-      SLUG-CAP begin dup 0 > if slug over 1- + c@ 45 <> else false then while 1- repeat
+   SB$ {: slug:str :}
+   slug STR:len SLUG-CAP > if
+      SLUG-CAP begin dup 0 > if slug STR:data over 1- + c@ 45 <> else false then while 1- repeat
       dup 0 > if 1- else drop SLUG-CAP then
-   else size then {: final:n :}
-   final 0= if s" untitled" {: fallback:ptr fu:n :}
-      fallback SLUG-ROW fu BYTE-COPY fu SLUG-U !
+   else slug STR:len then {: final:n :}
+   final 0= if s" untitled" {: fallback:str :}
+      fallback STR:data SLUG-ROW fallback STR:len BYTE-COPY fallback STR:len SLUG-U !
    else
-      slug SLUG-ROW final BYTE-COPY final SLUG-U !
+      slug STR:data SLUG-ROW final BYTE-COPY final SLUG-U !
    then
-   SLUG-ROW SLUG-U @ ;
+   SLUG-ROW SLUG-U @ >str ;
 \ A new id is the prefix, the title's slug and a random suffix. One longer
 \ than ID-MAX fails as invalid before SB holds it, whatever the prefix's length.
-: NEW-ID$ ( ptr u8 n -- ptr u8 n )
-   SLUGIFY$ 2drop
+: NEW-ID$ ( str -- str )
+   SLUGIFY$ drop
    PREFIX-U @ 1+ SLUG-U @ + 1+ 8 + ID-MAX > s" Invalid issue id" ?FAIL
-   RANDOM-SUFFIX drop HEX-ROW 8 BYTE-COPY
+   RANDOM-SUFFIX STR:data HEX-ROW 8 BYTE-COPY
    SB-RESET PREFIX$ SB-APPEND 45 SB-APPEND-C
-   SLUG-ROW SLUG-U @ SB-APPEND 45 SB-APPEND-C
-   HEX-ROW 8 SB-APPEND SB$ ;
+   SLUG-ROW SLUG-U @ >str SB-APPEND 45 SB-APPEND-C
+   HEX-ROW 8 >str SB-APPEND SB$ ;
 
 create PATH-ONE PATH-CAP allot
 variable PATH-ONE-U
 create PATH-TWO PATH-CAP allot
 variable PATH-TWO-U
+\ A path being built. SB holds 1 KiB and a path PATH-CAP bytes: one that would
+\ pass PATH-CAP is an I/O error, as PATH-ONE! names it.
+create PB PATH-CAP allot
+variable PB-U
+: PB-RESET ( -- ) 0 PB-U ! ;
+: PB$ ( -- str ) PB PB-U @ >str ;
+: PB-APPEND ( str -- )
+   {: a:str :}
+   PB-U @ a STR:len + PATH-CAP > s" I/O error" ?FAIL
+   a STR:data PB PB-U @ + a STR:len BYTE-COPY a STR:len PB-U +! ;
+: PB-APPEND-C ( n -- )
+   {: c:n :}
+   PB-U @ 1+ PATH-CAP > s" I/O error" ?FAIL
+   c PB PB-U @ + c! 1 PB-U +! ;
 PTR-VARIABLE TITLE-A
 variable TITLE-U
 PTR-VARIABLE DESC-A
@@ -1238,61 +1273,65 @@ variable PARENT-U
 variable PARENT-SET
 PTR-VARIABLE AFTER-A
 variable AFTER-U
+: TITLE$ ( -- str ) TITLE-A @ TITLE-U @ >str ;
+: DESC$ ( -- str ) DESC-A @ DESC-U @ >str ;
+: PARENT$ ( -- str ) PARENT-A @ PARENT-U @ >str ;
+: AFTER$ ( -- str ) AFTER-A @ AFTER-U @ >str ;
 variable AFTER-SET
 variable ADD-PRIORITY
 variable ARG-I
 variable AFTER-IDX
 variable PARENT-IDX
 
-: PATH-ONE! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u PATH-CAP > s" I/O error" ?FAIL
-   a PATH-ONE u BYTE-COPY u PATH-ONE-U ! ;
-: PATH-TWO! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u PATH-CAP > s" I/O error" ?FAIL
-   a PATH-TWO u BYTE-COPY u PATH-TWO-U ! ;
-: PATH-ONE$ ( -- ptr u8 n ) PATH-ONE PATH-ONE-U @ ;
-: PATH-TWO$ ( -- ptr u8 n ) PATH-TWO PATH-TWO-U @ ;
+: PATH-ONE! ( str -- )
+   {: a:str :}
+   a STR:len PATH-CAP > s" I/O error" ?FAIL
+   a STR:data PATH-ONE a STR:len BYTE-COPY a STR:len PATH-ONE-U ! ;
+: PATH-TWO! ( str -- )
+   {: a:str :}
+   a STR:len PATH-CAP > s" I/O error" ?FAIL
+   a STR:data PATH-TWO a STR:len BYTE-COPY a STR:len PATH-TWO-U ! ;
+: PATH-ONE$ ( -- str ) PATH-ONE PATH-ONE-U @ >str ;
+: PATH-TWO$ ( -- str ) PATH-TWO PATH-TWO-U @ >str ;
 \ Whether an argument after the first is the text: quick add's first argument
 \ is its title, whatever it reads.
-: ARG-AT? ( ptr u8 n -- bool )
-   {: a:ptr u:n :}
-   script-argc 1 ?do i script-argv$ a u STR= if true unloop exit then loop false ;
+: ARG-AT? ( str -- bool )
+   {: a:str :}
+   script-argc 1 ?do i script-argv$ a STR:= if true unloop exit then loop false ;
 : NEXT-ARG? ( -- bool ) ARG-I @ 1+ script-argc < ;
-: TAKE-ARG ( -- ptr u8 n )
+: TAKE-ARG ( -- str )
    1 ARG-I +! ARG-I @ script-argv$ ;
-: FIND-PREFIX ( ptr u8 n -- n )
-   {: a:ptr u:n :}
+: FIND-PREFIX ( str -- n )
+   {: a:str :}
    -1 MATCH-I !
    ISSUE-N @ 0 ?do
-      i F-ID FIELD$ a u STARTS-WITH? if
+      i F-ID FIELD$ a STR:STARTS-WITH? if
          MATCH-I @ -1 <> if -2 MATCH-I ! else i MATCH-I ! then
       then
    loop MATCH-I @ ;
 \ The lowest record with the id, or -1. Filesystem ids may repeat and ID!
 \ reorders a chain, so the walk keeps the least match.
-: FIND-EXACT ( ptr u8 n -- n )
-   {: a:ptr u:n :}
+: FIND-EXACT ( str -- n )
+   {: a:str :}
    ID-BUCKETS @ 0= if -1 exit then
-   -1 a u STR-HASH ID-BUCKETS @ BUCKET ID-HEADS @
+   -1 a STR-HASH ID-BUCKETS @ BUCKET ID-HEADS @
    begin dup -1 <> while
       {: best:n at:n :}
-      at F-ID FIELD$ a u STR= best -1 = at best < or and
+      at F-ID FIELD$ a STR:= best -1 = at best < or and
       if at else best then
       at ID-NEXT @
    repeat drop ;
-: RESOLVE-LABELED ( ptr u8 n ptr u8 n -- n )
-   {: a:ptr u:n label:ptr lu:n :}
-   a u FIND-PREFIX
-   dup -1 = label lu a u ?ISSUE-ERROR
-   dup -2 = s" Ambiguous ID: " a u ?ISSUE-ERROR ;
-: NEW-RECORD ( ptr u8 n -- n )
-   {: id:ptr iu:n :}
+: RESOLVE-LABELED ( str str -- n )
+   {: a:str label:str :}
+   a FIND-PREFIX
+   dup -1 = label a ?ISSUE-ERROR
+   dup -2 = s" Ambiguous ID: " a ?ISSUE-ERROR ;
+: NEW-RECORD ( str -- n )
+   {: id:str :}
    ISSUE-N @ 1+ REC-CELLS * RECORDS-RESERVE
    ISSUE-N @ {: idx:n :}
    ISSUE-N @ 1+ ISSUE-N !
-   id iu idx F-ID FIELD!
+   id idx F-ID FIELD!
    idx ID-LINK
    idx F-DESC FIELD-EMPTY
    idx F-CLOSED FIELD-EMPTY
@@ -1313,39 +1352,40 @@ variable PARENT-IDX
    -1 idx F-EDGES-TAIL REC-CELL !
    0 idx F-STALE REC-CELL !
    idx ;
-\ A parent's own folder, built in SB: the one it has, else D/p beside its file
+\ A parent's own folder, built in PB: the one it has, else D/p beside its file
 \ D/p.md, D being a partition root or the own folder of p's parent.
-: OWN-FOLDER$ ( n -- ptr u8 n )
+: OWN-FOLDER$ ( n -- str )
    {: idx:n :}
-   idx F-PATH FIELD$ {: path:ptr pu:n :}
+   idx F-PATH FIELD$ {: path:str :}
    idx OWN-FOLDER-U {: own-u:n :}
-   SB-RESET
-   own-u 0 > if path own-u SB-APPEND SB$ exit then
-   path pu path pu FS:BASENAME nip - SB-APPEND idx F-ID FIELD$ SB-APPEND SB$ ;
-\ Refuses a record whose file D/<id>.md would not fit FS-PATH-CAP, given the
+   PB-RESET
+   own-u 0 > if path STR:data own-u >str PB-APPEND PB$ exit then
+   path STR:data path STR:len path FS:BASENAME STR:len - >str PB-APPEND
+   idx F-ID FIELD$ PB-APPEND PB$ ;
+\ Refuses a record whose file D/<id>.md would not fit PATH-CAP, given the
 \ length of its folder D.
 : CHECK-FILE-FITS ( n n -- )
    {: du:n idx:n :}
-   du 1+ idx F-ID FIELD$ nip + 3 + PATH-CAP > s" I/O error" ?FAIL ;
+   du 1+ idx F-ID FIELD$ STR:len + 3 + PATH-CAP > s" I/O error" ?FAIL ;
 \ Refuses a parent whose own folder path holds anything but a directory, a link
-\ included, or whose file moved into it would not fit FS-PATH-CAP. SB holds
+\ included, or whose file moved into it would not fit PATH-CAP. PB holds
 \ the own folder.
 : CHECK-OWN-FOLDER ( n -- )
    {: idx:n :}
-   idx OWN-FOLDER$ {: own:ptr ou:n :}
-   own ou TRY-LSTAT-MODE MATCH option
+   idx OWN-FOLDER$ {: own:str :}
+   own TRY-LSTAT-MODE MATCH option
       none OF false ENDOF
       some OF FS:S-IFMT and FS:S-IFDIR <> ENDOF
-   ;MATCH s" Not a directory: " own ou ?ISSUE-ERROR
-   ou idx CHECK-FILE-FITS ;
+   ;MATCH s" Not a directory: " own ?ISSUE-ERROR
+   own STR:len idx CHECK-FILE-FITS ;
 \ A parent without its own folder gets one: D/p.md moves to D/p/p.md. Its
 \ callers run CHECK-OWN-FOLDER before they write anything.
 : ENSURE-OWN-FOLDER ( n -- )
    {: parent:n :}
    parent OWN-FOLDER? if exit then
    parent OWN-FOLDER$ PATH-ONE!
-   SB-RESET PATH-ONE$ SB-APPEND 47 SB-APPEND-C
-   parent F-ID FIELD$ SB-APPEND s" .md" SB-APPEND SB$ PATH-TWO!
+   PB-RESET PATH-ONE$ PB-APPEND 47 PB-APPEND-C
+   parent F-ID FIELD$ PB-APPEND s" .md" PB-APPEND PB$ PATH-TWO!
    PATH-ONE$ MAKE-ISSUE-DIRS
    parent F-PATH FIELD$ PATH-TWO$ RENAME-ISSUE-NOREPLACE
    PATH-TWO$ parent F-PATH FIELD! ;
@@ -1354,20 +1394,20 @@ variable PARENT-IDX
    0 TITLE-U ! 0 DESC-U ! 0 PARENT-U ! 0 AFTER-U !
    0 PARENT-SET ! 0 AFTER-SET ! 2 ADD-PRIORITY !
    begin ARG-I @ script-argc < while
-      ARG-I @ script-argv$ {: a:ptr u:n :}
-      a u s" -p" STR= NEXT-ARG? and if
-         TAKE-ARG 2dup DECIMAL:EXACT MATCH option
-            none OF s" Invalid priority: " 2swap ISSUE-ERROR ENDOF
-            some OF {: value:n :} 2drop value 0 max 9 min ADD-PRIORITY ! ENDOF
+      ARG-I @ script-argv$ {: a:str :}
+      a s" -p" STR:= NEXT-ARG? and if
+         TAKE-ARG dup DECIMAL:EXACT MATCH option
+            none OF s" Invalid priority: " swap ISSUE-ERROR ENDOF
+            some OF {: value:n :} drop value 0 max 9 min ADD-PRIORITY ! ENDOF
          ;MATCH
-      else a u s" -d" STR= NEXT-ARG? and if
-         TAKE-ARG DESC-U ! DESC-A !
-      else a u s" -P" STR= NEXT-ARG? and if
-         TAKE-ARG PARENT-U ! PARENT-A ! 1 PARENT-SET !
-      else a u s" -a" STR= NEXT-ARG? and if
-         TAKE-ARG AFTER-U ! AFTER-A ! 1 AFTER-SET !
-      else TITLE-U @ 0= u 0 > and if
-         a c@ 45 <> if a TITLE-A ! u TITLE-U ! then
+      else a s" -d" STR:= NEXT-ARG? and if
+         TAKE-ARG str> DESC-U ! DESC-A !
+      else a s" -P" STR:= NEXT-ARG? and if
+         TAKE-ARG str> PARENT-U ! PARENT-A ! 1 PARENT-SET !
+      else a s" -a" STR:= NEXT-ARG? and if
+         TAKE-ARG str> AFTER-U ! AFTER-A ! 1 AFTER-SET !
+      else TITLE-U @ 0= a STR:len 0 > and if
+         a STR:data c@ 45 <> if a STR:data TITLE-A ! a STR:len TITLE-U ! then
       then then then then then
       1 ARG-I +!
    repeat ;
@@ -1375,7 +1415,7 @@ variable PARENT-IDX
 : ADD-TASK ( -- )
    TITLE-U @ 0= s" Error: title required" ?FAIL
    PARENT-SET @ 0<> AFTER-SET @ 0<> and if
-      PARENT-A @ PARENT-U @ AFTER-A @ AFTER-U @ STR=
+      PARENT$ AFTER$ STR:=
       s" Error: parent and after cannot be the same issue" ?FAIL
    then
    \ The new id needs the prefix. One keyed walk then loads what add checks:
@@ -1383,52 +1423,53 @@ variable PARENT-IDX
    \ partition at any depth; then the -a and -P tasks.
    LOAD-PREFIX
    1 SCAN-KEYED !
-   TITLE-A @ TITLE-U @ NEW-ID$ SCAN-KEY+
-   AFTER-SET @ 0<> if AFTER-A @ AFTER-U @ SCAN-KEY+ then
-   PARENT-SET @ 0<> if PARENT-A @ PARENT-U @ SCAN-KEY+ then
+   TITLE$ NEW-ID$ SCAN-KEY+
+   AFTER-SET @ 0<> if AFTER$ SCAN-KEY+ then
+   PARENT-SET @ 0<> if PARENT$ SCAN-KEY+ then
    true LOAD-ISSUES
    -1 AFTER-IDX !
-   AFTER-SET @ 0<> if AFTER-A @ AFTER-U @ s" After issue not found: " RESOLVE-LABELED AFTER-IDX ! then
+   AFTER-SET @ 0<> if AFTER$ s" After issue not found: " RESOLVE-LABELED AFTER-IDX ! then
    -1 PARENT-IDX !
-   PARENT-SET @ 0<> if PARENT-A @ PARENT-U @ s" Parent issue not found: " RESOLVE-LABELED PARENT-IDX ! then
+   PARENT-SET @ 0<> if PARENT$ s" Parent issue not found: " RESOLVE-LABELED PARENT-IDX ! then
    PARENT-IDX @ -1 <> if
       PARENT-IDX @ F-ID FIELD$ CREATABLE-ID? 0= s" Invalid issue id" ?FAIL
       PARENT-IDX @ F-ARCHIVED REC-CELL @ 0<>
-      s" Parent issue is archived: " PARENT-A @ PARENT-U @ ?ISSUE-ERROR
+      s" Parent issue is archived: " PARENT$ ?ISSUE-ERROR
       PARENT-IDX @ PARSE-RECORD
       PARENT-IDX @ CHECK-ERROR
       PARENT-IDX @ F-STATUS REC-CELL @ 2 =
-      s" Parent issue is closed: " PARENT-A @ PARENT-U @ ?ISSUE-ERROR
+      s" Parent issue is closed: " PARENT$ ?ISSUE-ERROR
    then
    \ The first key is the new id.
-   0 SCAN-KEY-BYTES 0 SCAN-KEY-ENDS @ 2dup CREATABLE-ID? 0= s" Invalid issue id" ?FAIL
-   2dup FIND-EXACT -1 <> s" Issue already exists" ?FAIL
+   0 SCAN-KEY-BYTES 0 SCAN-KEY-ENDS @ >str
+   dup CREATABLE-ID? 0= s" Invalid issue id" ?FAIL
+   dup FIND-EXACT -1 <> s" Issue already exists" ?FAIL
    NEW-RECORD {: idx:n :}
-   TITLE-A @ TITLE-U @ idx F-TITLE FIELD!
-   DESC-U @ 0 > if DESC-A @ DESC-U @ idx F-DESC FIELD! then
+   TITLE$ idx F-TITLE FIELD!
+   DESC-U @ 0 > if DESC$ idx F-DESC FIELD! then
    ADD-PRIORITY @ idx F-PRIORITY REC-CELL !
    TIMESTAMP$ idx F-CREATED FIELD!
    AFTER-IDX @ -1 <> if
       0 BLOCK-U ! AFTER-IDX @ F-ID FIELD$ BLOCK-ADD
-      0 BLOCK-BUF BLOCK-U @ idx F-BLOCKS FIELD!
+      0 BLOCK-BUF BLOCK-U @ >str idx F-BLOCKS FIELD!
    then
    \ A child goes in its parent's own folder, which is missing or a directory.
    \ With no parent, a folder already named after the task holds it, unless a
    \ link names that folder. The new file's path and the path the parent's
-   \ file moves to fit FS-PATH-CAP, and the new path holds nothing. So add
+   \ file moves to fit PATH-CAP, and the new path holds nothing. So add
    \ neither replaces an entry nor writes through a link, and it refuses before
-   \ any write. SB holds the folder; nest says whether the file goes in it.
+   \ any write. PB holds the folder; nest says whether the file goes in it.
    PARENT-IDX @ -1 <> if
       PARENT-IDX @ CHECK-OWN-FOLDER
       true
    else
-      SB-RESET s" .dots/" SB-APPEND idx F-ID FIELD$ SB-APPEND
-      SB$ FS:DIR? dup if SB$ FS:SYMLINK? s" Issue already exists" ?FAIL then
+      PB-RESET s" .dots/" PB-APPEND idx F-ID FIELD$ PB-APPEND
+      PB$ FS:DIR? dup if PB$ FS:SYMLINK? s" Issue already exists" ?FAIL then
    then {: nest:bool :}
-   nest if SB$ nip else s" .dots" nip then idx CHECK-FILE-FITS
-   nest if 47 SB-APPEND-C idx F-ID FIELD$ SB-APPEND then
-   s" .md" SB-APPEND SB$ FS:TRY-LSTAT s" Issue already exists" ?FAIL
-   SB$ idx F-PATH FIELD!
+   nest if PB$ STR:len else s" .dots" STR:len then idx CHECK-FILE-FITS
+   nest if 47 PB-APPEND-C idx F-ID FIELD$ PB-APPEND then
+   s" .md" PB-APPEND PB$ FS:TRY-LSTAT s" Issue already exists" ?FAIL
+   PB$ idx F-PATH FIELD!
    s" .dots" MAKE-ISSUE-DIRS SAVE-CONFIG
    PARENT-IDX @ -1 <> if
       PARENT-IDX @ ENSURE-OWN-FOLDER
@@ -1437,10 +1478,7 @@ variable PARENT-IDX
    then
    idx SAVE-RECORD
    s" --json" ARG-AT? if
-      JSON-OUT-BUF 1024 BUF:N>BLEN BUF:INIT
-      JSON-W JSON-OUT-BUF JSON:WRITE-OPEN-BUF
-      idx JSON-ISSUE dup JSON:WRITTEN$ DOT-IO:PRINTLN JSON:WRITE-CLOSE
-      JSON-OUT-BUF BUF:DISPOSE
+      JSON-OPEN idx JSON-ISSUE JSON-PRINT
    else idx F-ID FIELD$ DOT-IO:PRINTLN then ;
 : ADD-COMMAND ( -- )
    script-argc 1 = s" Usage: dot add <title> [options]" ?FAIL
@@ -1448,10 +1486,11 @@ variable PARENT-IDX
 \ Quick add takes its first argument verbatim as the title, over any PARSE-ADD
 \ found, and the rest as add's options.
 : QUICK-ADD ( -- )
-   1 PARSE-ADD 0 script-argv$ TITLE-U ! TITLE-A ! ADD-TASK ;
+   1 PARSE-ADD 0 script-argv$ str> TITLE-U ! TITLE-A ! ADD-TASK ;
 
 PTR-VARIABLE REASON-A
 variable REASON-U
+: REASON$ ( -- str ) REASON-A @ REASON-U @ >str ;
 variable REASON-PRESENT
 variable STATUS-INDEX
 variable STATUS-MODE
@@ -1461,17 +1500,17 @@ variable CLOSED-TIME-U
 
 : RECORD-PATH? ( n -- bool ) F-PATH FIELD$ FS:FILE? ;
 : CHECK-PATH ( n -- ) RECORD-PATH? 0= s" Issue not found" ?FAIL ;
-: STATUS-DIR-U ( ptr u8 n -- n )
-   {: path:ptr pu:n :}
-   pu begin dup 0 > while
-      dup 1- path + c@ 47 = if 1- exit then
+: STATUS-DIR-U ( str -- n )
+   {: path:str :}
+   path STR:len begin dup 0 > while
+      dup 1- path STR:data + c@ 47 = if 1- exit then
       1-
    repeat drop 0 ;
-: STATUS-UNDER? ( ptr u8 n ptr u8 n -- bool )
-   {: path:ptr pu:n dir:ptr du:n :}
-   pu du <= if false exit then
-   path du dir du STR= 0= if false exit then
-   path du + c@ 47 = ;
+: STATUS-UNDER? ( str str -- bool )
+   {: path:str dir:str :}
+   path STR:len dir STR:len <= if false exit then
+   path STR:data dir STR:len >str dir STR:= 0= if false exit then
+   path STR:data dir STR:len + c@ 47 = ;
 \ A task's descendants are the records, at any depth, under its own folder and
 \ under its legacy folder, the one named after it at the top of its partition,
 \ where add -P used to put its children. An archived task also has those under
@@ -1479,21 +1518,25 @@ variable CLOSED-TIME-U
 : STATUS-DESCENDANT? ( n n -- bool )
    {: child:n parent:n :}
    child parent = if false exit then
-   child F-PATH FIELD$ {: cp:ptr cpu:n :}
+   child F-PATH FIELD$ {: cp:str :}
    parent F-ARCHIVED REC-CELL @ 0<> {: archived:bool :}
    child F-ARCHIVED REC-CELL @ parent F-ARCHIVED REC-CELL @ = if
       parent OWN-FOLDER-U {: own-u:n :}
       own-u 0 > if
-         cp cpu parent F-PATH FIELD$ drop own-u STATUS-UNDER? if true exit then
+         cp parent F-PATH FIELD$ STR:data own-u >str STATUS-UNDER?
+         if true exit then
       then
-      archived if s" .dots/archive/" else s" .dots/" then nip {: base-u:n :}
-      cp base-u + cpu base-u - parent F-ID FIELD$ STATUS-UNDER? exit
+      archived if s" .dots/archive/" else s" .dots/" then STR:len {: base-u:n :}
+      cp STR:data base-u + cp STR:len base-u - >str
+      parent F-ID FIELD$ STATUS-UNDER? exit
    then
    archived 0= if false exit then
-   s" .dots/" nip {: active-u:n :}
-   cp active-u + cpu active-u - parent F-ID FIELD$ STATUS-UNDER? ;
-: ARCHIVE-PATH? ( ptr u8 n -- bool )
-   {: p:ptr u:n :} u 14 >= if p 14 s" .dots/archive/" STR= else false then ;
+   s" .dots/" STR:len {: active-u:n :}
+   cp STR:data active-u + cp STR:len active-u - >str
+   parent F-ID FIELD$ STATUS-UNDER? ;
+: ARCHIVE-PATH? ( str -- bool )
+   {: p:str :}
+   p STR:len 14 >= if p STR:data 14 >str s" .dots/archive/" STR:= else false then ;
 \ i is a descendant of idx that is error-free and not closed.
 : OPEN-DESCENDANT? ( n n -- bool )
    {: i:n idx:n :}
@@ -1507,54 +1550,54 @@ variable CLOSED-TIME-U
       i idx OPEN-DESCENDANT? if true unloop exit then
    loop false ;
 \ Fails with <prefix><id>: children are not all closed.
-: CHILDREN-OPEN-FAIL ( ptr u8 n ptr u8 n -- )
-   {: prefix:ptr pu:n id:ptr iu:n :}
-   SB-RESET prefix pu SB-APPEND id iu SB-APPEND
+: CHILDREN-OPEN-FAIL ( str str -- )
+   {: prefix:str id:str :}
+   SB-RESET prefix SB-APPEND id SB-APPEND
    s" : children are not all closed" SB-APPEND SB$ FAIL ;
 : VALIDATE-STATUS-DESCENDANTS ( n -- )
    {: idx:n :}
    ISSUE-N @ 0 ?do i idx CHECK-DESCENDANT loop ;
-: STATUS-IN-SUBTREE? ( ptr u8 n ptr u8 n -- bool )
-   {: path:ptr pu:n root:ptr ru:n :}
-   path pu root ru STR= if true exit then
-   path pu root ru STATUS-UNDER? ;
+: STATUS-IN-SUBTREE? ( str str -- bool )
+   {: path:str root:str :}
+   path root STR:= if true exit then
+   path root STATUS-UNDER? ;
 \ Move a record in the subtree at the old path to the new one, archived when
 \ the new path is.
-: REBASE-RECORD ( n ptr u8 n ptr u8 n bool -- )
-   {: i:n old:ptr ou:n new:ptr nu:n archived:bool :}
-   i F-PATH FIELD$ {: path:ptr pu:n :}
-   path pu old ou STATUS-IN-SUBTREE? 0= if exit then
-   SB-RESET new nu SB-APPEND path ou + pu ou - SB-APPEND SB$ i F-PATH FIELD!
+: REBASE-RECORD ( n str str bool -- )
+   {: i:n old:str new:str archived:bool :}
+   i F-PATH FIELD$ {: path:str :}
+   path old STATUS-IN-SUBTREE? 0= if exit then
+   PB-RESET new PB-APPEND path STR:data old STR:len + path STR:len old STR:len - >str PB-APPEND PB$ i F-PATH FIELD!
    archived if 1 else 0 then i F-ARCHIVED REC-CELL ! ;
-: REBASE-STATUS-SUBTREE ( ptr u8 n ptr u8 n -- )
-   {: old:ptr ou:n new:ptr nu:n :}
-   new nu ARCHIVE-PATH? {: archived:bool :}
-   ISSUE-N @ 0 ?do i old ou new nu archived REBASE-RECORD loop ;
+: REBASE-STATUS-SUBTREE ( str str -- )
+   {: old:str new:str :}
+   new ARCHIVE-PATH? {: archived:bool :}
+   ISSUE-N @ 0 ?do i old new archived REBASE-RECORD loop ;
 : REBASE-STATUS-MOVED ( -- ) PATH-ONE$ PATH-TWO$ REBASE-STATUS-SUBTREE ;
 : ASSERT-ARCHIVE-REAL ( -- )
    s" .dots/archive" FS:SYMLINK? s" Unsafe archive symlink" ?FAIL ;
-: ASSERT-ARCHIVE-PATH-REAL ( ptr u8 n -- )
-   {: path:ptr pu:n :}
+: ASSERT-ARCHIVE-PATH-REAL ( str -- )
+   {: path:str :}
    ASSERT-ARCHIVE-REAL
-   s" .dots/archive/" nip begin dup pu < while
-      path over + c@ 47 = if
-         path over FS:SYMLINK? s" Unsafe archive symlink" ?FAIL
+   s" .dots/archive/" STR:len begin dup path STR:len < while
+      path STR:data over + c@ 47 = if
+         path STR:data over >str FS:SYMLINK? s" Unsafe archive symlink" ?FAIL
       then
       1+
    repeat drop
-   path pu FS:SYMLINK? s" Unsafe archive symlink" ?FAIL ;
-: STATUS-ENSURE-ARCHIVE-PARENT ( ptr u8 n -- )
-   {: path:ptr pu:n :}
-   path pu STATUS-DIR-U {: parent-u:n :}
-   s" .dots/archive" nip parent-u > if exit then
-   s" .dots/archive" nip 1+ begin dup parent-u < while
-      path over + c@ 47 = if
-         path over FS:SYMLINK? s" Unsafe archive symlink" ?FAIL
+   path FS:SYMLINK? s" Unsafe archive symlink" ?FAIL ;
+: STATUS-ENSURE-ARCHIVE-PARENT ( str -- )
+   {: path:str :}
+   path STATUS-DIR-U {: parent-u:n :}
+   s" .dots/archive" STR:len parent-u > if exit then
+   s" .dots/archive" STR:len 1+ begin dup parent-u < while
+      path STR:data over + c@ 47 = if
+         path STR:data over >str FS:SYMLINK? s" Unsafe archive symlink" ?FAIL
       then
       1+
    repeat drop
-   path parent-u FS:SYMLINK? s" Unsafe archive symlink" ?FAIL
-   path parent-u MAKE-ISSUE-DIRS ;
+   path STR:data parent-u >str FS:SYMLINK? s" Unsafe archive symlink" ?FAIL
+   path STR:data parent-u >str MAKE-ISSUE-DIRS ;
 \ Move a top-level record's file or own folder between the partitions, leaving
 \ the paths in PATH-ONE and PATH-TWO. Whether it moved: not when the record is
 \ a child or already in the target partition.
@@ -1568,17 +1611,17 @@ variable CLOSED-TIME-U
    then
    idx F-CHILD REC-CELL @ 0<> if false exit then
    ASSERT-ARCHIVE-REAL
-   idx F-PATH FIELD$ {: path:ptr pu:n :}
-   path pu STATUS-DIR-U {: dir-u:n :}
-   from-archive if s" .dots/archive" nip else s" .dots" nip then
+   idx F-PATH FIELD$ {: path:str :}
+   path STATUS-DIR-U {: dir-u:n :}
+   from-archive if s" .dots/archive" STR:len else s" .dots" STR:len then
    {: base-u:n :}
-   dir-u base-u > if path dir-u else path pu then PATH-ONE!
-   PATH-ONE$ {: src:ptr su:n :}
-   SB-RESET to-archive if s" .dots/archive/" else s" .dots/" then
-   SB-APPEND
-   src from-archive if 14 else 6 then +
-   su from-archive if 14 else 6 then - SB-APPEND
-   SB$ PATH-TWO!
+   dir-u base-u > if path STR:data dir-u >str else path then PATH-ONE!
+   PATH-ONE$ {: src:str :}
+   PB-RESET to-archive if s" .dots/archive/" else s" .dots/" then
+   PB-APPEND
+   src STR:data from-archive if 14 else 6 then +
+   src STR:len from-archive if 14 else 6 then - >str PB-APPEND
+   PB$ PATH-TWO!
    to-archive if PATH-TWO$ STATUS-ENSURE-ARCHIVE-PARENT then
    PATH-ONE$ PATH-TWO$ RENAME-ISSUE-NOREPLACE true ;
 : MOVE-STATUS-PATH ( n bool -- ) STATUS-RENAME if REBASE-STATUS-MOVED then ;
@@ -1601,10 +1644,10 @@ variable FAMILY-N
 : IN-FAMILY? ( n -- bool )
    {: idx:n :}
    FAMILY-N @ 0 ?do i FAMILY @ idx = if true unloop exit then loop false ;
-: FAMILY-ID? ( ptr u8 n -- bool )
-   {: id:ptr iu:n :}
+: FAMILY-ID? ( str -- bool )
+   {: id:str :}
    FAMILY-N @ 0 ?do
-      i FAMILY @ F-ID FIELD$ id iu STR= if true unloop exit then
+      i FAMILY @ F-ID FIELD$ id STR:= if true unloop exit then
    loop false ;
 \ A task's family is the task and, to a fixed point, every status descendant
 \ of a member. A record an earlier operand removed has no path.
@@ -1613,7 +1656,7 @@ variable FAMILY-N
    0 begin dup FAMILY-N @ < while
       dup FAMILY @ {: member:n :}
       ISSUE-N @ 0 ?do
-         i F-PATH FIELD$ nip 0<> if
+         i F-PATH FIELD$ STR:len 0<> if
             i member STATUS-DESCENDANT? if
                i IN-FAMILY? 0= if i FAMILY-ADD then
             then
@@ -1622,9 +1665,9 @@ variable FAMILY-N
       1+
    repeat drop ;
 \ Whether anything, a dangling symlink included, takes the path.
-: OCCUPIED? ( ptr u8 n -- bool )
-   {: path:ptr pu:n :}
-   path pu FS:EXISTS? path pu FS:SYMLINK? or ;
+: OCCUPIED? ( str -- bool )
+   {: path:str :}
+   path FS:EXISTS? path FS:SYMLINK? or ;
 \ fix repairs each top-level folder .dots/<f>/ holding no valid task f. With no
 \ task f anywhere it is an orphan folder: its regular .md files move to .dots/.
 \ With one valid task f it is f's legacy folder: what a scan reads in it,
@@ -1645,65 +1688,65 @@ create FIX-SOURCE-ROW PATH-CAP allot
 variable FIX-SOURCE-U
 create FIX-DEST-ROW PATH-CAP allot
 variable FIX-DEST-U
-: FIX-SOURCE$ ( -- ptr u8 n ) FIX-SOURCE-ROW FIX-SOURCE-U @ ;
-: FIX-DEST$ ( -- ptr u8 n ) FIX-DEST-ROW FIX-DEST-U @ ;
-: FIX-DEST! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u PATH-CAP > s" I/O error" ?FAIL
-   a FIX-DEST-ROW u BYTE-COPY u FIX-DEST-U ! ;
-: COUNT-FIX-ENTRY ( ptr u8 n -- ) 2drop 1 FIX-LEFT +! ;
+: FIX-SOURCE$ ( -- str ) FIX-SOURCE-ROW FIX-SOURCE-U @ >str ;
+: FIX-DEST$ ( -- str ) FIX-DEST-ROW FIX-DEST-U @ >str ;
+: FIX-DEST! ( str -- )
+   {: a:str :}
+   a STR:len PATH-CAP > s" I/O error" ?FAIL
+   a STR:data FIX-DEST-ROW a STR:len BYTE-COPY a STR:len FIX-DEST-U ! ;
+: COUNT-FIX-ENTRY ( str -- ) drop 1 FIX-LEFT +! ;
 \ Whether a valid task f lies in the folder, which is then that task's own.
-: FIX-HOME? ( ptr u8 n -- bool )
-   {: id:ptr iu:n :}
+: FIX-HOME? ( str -- bool )
+   {: id:str :}
    ISSUE-N @ 0 ?do
-      i F-ERROR REC-CELL @ 0= i F-ID FIELD$ id iu STR= and if
+      i F-ERROR REC-CELL @ 0= i F-ID FIELD$ id STR:= and if
          i F-PATH FIELD$ FIX-SOURCE$ STATUS-UNDER? if true unloop exit then
       then
    loop false ;
 \ The one valid task f in either partition, -1 without one. A malformed task f
 \ keeps its folder from being an orphan: with no valid f it ends fix with its
 \ diagnostic.
-: FIX-OWNER ( ptr u8 n -- n )
-   {: id:ptr iu:n :}
+: FIX-OWNER ( str -- n )
+   {: id:str :}
    -1 FIX-BAD !
    -1 ISSUE-N @ 0 ?do
-      i F-ID FIELD$ id iu STR= if
+      i F-ID FIELD$ id STR:= if
          i F-ERROR REC-CELL @ 0= if
-            dup 0 >= s" Ambiguous ID: " id iu ?ISSUE-ERROR
+            dup 0 >= s" Ambiguous ID: " id ?ISSUE-ERROR
             drop i
          else i FIX-BAD ! then
       then
    loop
    dup 0< FIX-BAD @ 0 >= and if FIX-BAD @ CHECK-ERROR then ;
-: FIX-PATHS ( ptr u8 n -- )
-   {: name:ptr nu:n :}
-   SB-RESET FIX-SOURCE$ SB-APPEND 47 SB-APPEND-C name nu SB-APPEND SB$ PATH-ONE!
-   SB-RESET FIX-DEST$ SB-APPEND 47 SB-APPEND-C name nu SB-APPEND SB$ PATH-TWO! ;
+: FIX-PATHS ( str -- )
+   {: name:str :}
+   PB-RESET FIX-SOURCE$ PB-APPEND 47 PB-APPEND-C name PB-APPEND PB$ PATH-ONE!
+   PB-RESET FIX-DEST$ PB-APPEND 47 PB-APPEND-C name PB-APPEND PB$ PATH-TWO! ;
 \ Whether the entry at PATH-ONE moves: a regular .md file, or, when the folder
 \ nests, a directory other than archive.
-: FIX-MOVES? ( ptr u8 n -- bool )
-   {: name:ptr nu:n :}
+: FIX-MOVES? ( str -- bool )
+   {: name:str :}
    PATH-ONE$ TRY-LSTAT-MODE MATCH option
       none OF 0 ENDOF
       some OF FS:S-IFMT and ENDOF
    ;MATCH {: kind:n :}
-   kind FS:S-IFREG = if name nu FILE-ENTRY? exit then
-   kind FS:S-IFDIR = FIX-NEST @ 0<> and if name nu s" archive" STR= 0= exit then
+   kind FS:S-IFREG = if name FILE-ENTRY? exit then
+   kind FS:S-IFDIR = FIX-NEST @ 0<> and if name s" archive" STR:= 0= exit then
    false ;
 \ Counts the entries that move and notes whether anything takes a destination,
 \ or a legacy entry would take f's own file's. FIX-FOLDER refuses on that
 \ after it checks the destination folder, before the first move.
 : FIX-CHECK ( n n -- )
    {: begin-at:n end-at:n :}
-   FIX-SOURCE$ FS:BASENAME {: id:ptr iu:n :}
+   FIX-SOURCE$ FS:BASENAME {: id:str :}
    0 FIX-MOVES ! 0 FIX-TAKEN !
    begin-at begin dup end-at < while
       {: at:n :}
-      at SCANNED-NAME {: name:ptr nu:n next:n :}
-      name nu FIX-PATHS
-      name nu FIX-MOVES? if
+      at SCANNED-NAME {: name:str next:n :}
+      name FIX-PATHS
+      name FIX-MOVES? if
          PATH-TWO$ OCCUPIED?
-         FIX-NEST @ 0<> name nu FILE-ENTRY? and if name nu 3 - id iu STR= or then
+         FIX-NEST @ 0<> name FILE-ENTRY? and if name str> 3 - >str id STR:= or then
          if 1 FIX-TAKEN ! then
          1 FIX-MOVES +!
       then
@@ -1713,9 +1756,9 @@ variable FIX-DEST-U
    {: begin-at:n end-at:n :}
    begin-at begin dup end-at < while
       {: at:n :}
-      at SCANNED-NAME {: name:ptr nu:n next:n :}
-      name nu FIX-PATHS
-      name nu FIX-MOVES? if
+      at SCANNED-NAME {: name:str next:n :}
+      name FIX-PATHS
+      name FIX-MOVES? if
          PATH-ONE$ PATH-TWO$ RENAME-ISSUE-NOREPLACE
          REBASE-STATUS-MOVED
       then
@@ -1724,13 +1767,13 @@ variable FIX-DEST-U
    0 FIX-LEFT !
    FIX-SOURCE$ [: COUNT-FIX-ENTRY ;] FS-LIST:EACH
    FIX-LEFT @ 0= if FIX-SOURCE$ REMOVE-ISSUE-DIR then ;
-: FIX-FOLDER ( ptr u8 n -- )
-   {: name:ptr nu:n :}
-   SB-RESET s" .dots/" SB-APPEND name nu SB-APPEND SB$ {: a:ptr u:n :}
-   a FIX-SOURCE-ROW u BYTE-COPY u FIX-SOURCE-U !
-   FIX-SOURCE$ FS:BASENAME {: id:ptr iu:n :}
-   id iu FIX-HOME? if exit then
-   id iu FIX-OWNER {: owner:n :}
+: FIX-FOLDER ( str -- )
+   {: name:str :}
+   PB-RESET s" .dots/" PB-APPEND name PB-APPEND PB$ {: a:str :}
+   a STR:data FIX-SOURCE-ROW a STR:len BYTE-COPY a STR:len FIX-SOURCE-U !
+   FIX-SOURCE$ FS:BASENAME {: id:str :}
+   id FIX-HOME? if exit then
+   id FIX-OWNER {: owner:n :}
    \ A nest can depend on an orphan repair.
    owner 0< if FIX-ORPHANS @ 0= else FIX-ORPHANS @ 0<> then if exit then
    owner 0< if
@@ -1738,7 +1781,7 @@ variable FIX-DEST-U
    else
       1 FIX-NEST ! owner OWN-FOLDER$ FIX-DEST!
       \ f's file lies beside the folder at the top: it moves in.
-      FIX-DEST$ FIX-SOURCE$ STR= if
+      FIX-DEST$ FIX-SOURCE$ STR:= if
          owner CHECK-OWN-FOLDER
          owner ENSURE-OWN-FOLDER 1 FIX-NESTED +! exit
       then
@@ -1757,7 +1800,7 @@ variable FIX-DEST-U
    \ closed.
    owner F-ARCHIVED REC-CELL @ 0<> if
       owner VALIDATE-STATUS-DESCENDANTS
-      owner STATUS-CHILDREN-OPEN? if s" Cannot nest " id iu CHILDREN-OPEN-FAIL then
+      owner STATUS-CHILDREN-OPEN? if s" Cannot nest " id CHILDREN-OPEN-FAIL then
       FIX-DEST$ ASSERT-ARCHIVE-PATH-REAL
    then
    owner CHECK-OWN-FOLDER
@@ -1766,18 +1809,18 @@ variable FIX-DEST-U
    begin-at end-at FIX-MOVE
    1 FIX-NESTED +! ;
 \ Runs FIX-FOLDER on the top-level folder .dots/<name>, archive and links aside.
-: FIX-NAME ( ptr u8 n -- )
-   {: name:ptr nu:n :}
-   name nu s" archive" STR= if exit then
-   SB-RESET s" .dots/" SB-APPEND name nu SB-APPEND SB$ PATH-TWO!
-   PATH-TWO$ FS:SYMLINK? 0= PATH-TWO$ FS:DIR? and if name nu FIX-FOLDER then ;
+: FIX-NAME ( str -- )
+   {: name:str :}
+   name s" archive" STR:= if exit then
+   PB-RESET s" .dots/" PB-APPEND name PB-APPEND PB$ PATH-TWO!
+   PATH-TWO$ FS:SYMLINK? 0= PATH-TWO$ FS:DIR? and if name FIX-FOLDER then ;
 \ Runs FIX-NAME on each name the scanned names hold before byte n.
 : FIX-PASS ( n -- )
    {: end-at:n :}
    0 begin dup end-at < while
       {: at:n :}
-      at SCANNED-NAME {: name:ptr nu:n next:n :}
-      name nu FIX-NAME
+      at SCANNED-NAME {: name:str next:n :}
+      name FIX-NAME
       next
    repeat drop ;
 : FIX-COMMAND ( -- )
@@ -1819,13 +1862,13 @@ variable REOPEN-CLEAN-ERROR
 variable REOPEN-TARGET
 variable REOPEN-WANTED-STATUS
 variable REOPEN-PARENT-KEEP-U
-: REOPEN-SOURCE$ ( -- ptr u8 n ) REOPEN-SOURCE REOPEN-SOURCE-U @ ;
-: REOPEN-DEST$ ( -- ptr u8 n ) REOPEN-DEST REOPEN-DEST-U @ ;
+: REOPEN-SOURCE$ ( -- str ) REOPEN-SOURCE REOPEN-SOURCE-U @ >str ;
+: REOPEN-DEST$ ( -- str ) REOPEN-DEST REOPEN-DEST-U @ >str ;
 : REOPEN-INDEX ( n -- n ) cells REOPEN-INDICES + @ ;
-: REOPEN-BACKUP$ ( n -- ptr u8 n )
+: REOPEN-BACKUP$ ( n -- str )
    {: at:n :}
    at 1024 * REOPEN-BACKUP-PATHS +
-   at cells REOPEN-BACKUP-US + @ ;
+   at cells REOPEN-BACKUP-US + @ >str ;
 : REOPEN-ADD ( n -- )
    REOPEN-N @ REOPEN-MAX >= ?CAP-FAIL
    REOPEN-N @ cells REOPEN-INDICES + !
@@ -1838,10 +1881,10 @@ variable REOPEN-PARENT-KEEP-U
    idx F-ARCHIVED REC-CELL @ {: archived:n :}
    ISSUE-N @ 0 ?do
       i idx <> i F-ARCHIVED REC-CELL @ archived = and i OWN-FOLDER? and if
-         i F-PATH FIELD$ {: path:ptr pu:n :}
-         path pu STATUS-DIR-U {: dir-u:n :}
-         idx F-PATH FIELD$ path dir-u STATUS-IN-SUBTREE? if
-            archived 0<> if path pu ASSERT-ARCHIVE-PATH-REAL then
+         i F-PATH FIELD$ {: path:str :}
+         path STATUS-DIR-U {: dir-u:n :}
+         idx F-PATH FIELD$ path STR:data dir-u >str STATUS-IN-SUBTREE? if
+            archived 0<> if path ASSERT-ARCHIVE-PATH-REAL then
             i PARSE-RECORD
             i CHECK-ERROR
             i F-STATUS REC-CELL @ 2 = if i REOPEN-ADD then
@@ -1850,71 +1893,70 @@ variable REOPEN-PARENT-KEEP-U
    loop
    idx REOPEN-ADD ;
 : REOPEN-ROOTS! ( n -- )
-   F-PATH FIELD$ {: path:ptr pu:n :}
-   s" .dots/archive/" nip {: base-u:n :}
-   path pu STATUS-DIR-U {: dir-u:n :}
-   dir-u base-u >= if dir-u else pu then {: root-u:n :}
+   F-PATH FIELD$ {: path:str :}
+   s" .dots/archive/" STR:len {: base-u:n :}
+   path STATUS-DIR-U {: dir-u:n :}
+   dir-u base-u >= if dir-u else path STR:len then {: root-u:n :}
    root-u PATH-CAP > s" I/O error" ?FAIL
-   path REOPEN-SOURCE root-u BYTE-COPY root-u REOPEN-SOURCE-U !
+   path STR:data REOPEN-SOURCE root-u BYTE-COPY root-u REOPEN-SOURCE-U !
    ISSUE-N @ 0 ?do
       i F-ARCHIVED REC-CELL @ 0<> i OWN-FOLDER? and if
-         i F-PATH FIELD$ {: ancestor:ptr au:n :}
-         ancestor au STATUS-DIR-U {: ancestor-dir:n :}
+         i F-PATH FIELD$ {: ancestor:str :}
+         ancestor STATUS-DIR-U {: ancestor-dir:n :}
          ancestor-dir REOPEN-SOURCE-U @ <
-         path pu ancestor ancestor-dir STATUS-IN-SUBTREE? and if
-            ancestor REOPEN-SOURCE ancestor-dir BYTE-COPY
+         path ancestor STR:data ancestor-dir >str STATUS-IN-SUBTREE? and if
+            ancestor STR:data REOPEN-SOURCE ancestor-dir BYTE-COPY
             ancestor-dir REOPEN-SOURCE-U !
          then
       then
    loop
-   SB-RESET s" .dots/" SB-APPEND
-   REOPEN-SOURCE base-u + REOPEN-SOURCE-U @ base-u - SB-APPEND
-   SB$ {: dst:ptr du:n :}
-   du PATH-CAP > s" I/O error" ?FAIL
-   dst REOPEN-DEST du BYTE-COPY
-   du REOPEN-DEST-U ! ;
+   PB-RESET s" .dots/" PB-APPEND
+   REOPEN-SOURCE base-u + REOPEN-SOURCE-U @ base-u - >str PB-APPEND
+   PB$ {: dst:str :}
+   dst STR:data REOPEN-DEST dst STR:len BYTE-COPY
+   dst STR:len REOPEN-DEST-U ! ;
 : REOPEN-ENSURE-DEST-PARENT ( -- )
-   REOPEN-DEST$ {: path:ptr pu:n :}
-   path pu STATUS-DIR-U {: parent-u:n :}
+   REOPEN-DEST$ {: path:str :}
+   path STATUS-DIR-U {: parent-u:n :}
    s" .dots" FS:SYMLINK? s" Unsafe active symlink" ?FAIL
-   s" .dots" nip REOPEN-PARENT-KEEP-U !
-   s" .dots" nip parent-u >= if exit then
-   s" .dots" nip 1+ begin dup parent-u < while
-      path over + c@ 47 = if
-         path over FS:SYMLINK? s" Unsafe active symlink" ?FAIL
-         path over FS:DIR? if dup REOPEN-PARENT-KEEP-U ! then
+   s" .dots" STR:len REOPEN-PARENT-KEEP-U !
+   s" .dots" STR:len parent-u >= if exit then
+   s" .dots" STR:len 1+ begin dup parent-u < while
+      path STR:data over + c@ 47 = if
+         path STR:data over >str FS:SYMLINK? s" Unsafe active symlink" ?FAIL
+         path STR:data over >str FS:DIR? if dup REOPEN-PARENT-KEEP-U ! then
       then
       1+
    repeat drop
-   path parent-u FS:SYMLINK? s" Unsafe active symlink" ?FAIL
-   path parent-u FS:DIR? if parent-u REOPEN-PARENT-KEEP-U ! then
-   path parent-u MAKE-ISSUE-DIRS ;
+   path STR:data parent-u >str FS:SYMLINK? s" Unsafe active symlink" ?FAIL
+   path STR:data parent-u >str FS:DIR? if parent-u REOPEN-PARENT-KEEP-U ! then
+   path STR:data parent-u >str MAKE-ISSUE-DIRS ;
 : REOPEN-CLEAN-NEW-PARENTS ( -- )
-   REOPEN-DEST$ {: path:ptr pu:n :}
-   path pu STATUS-DIR-U
+   REOPEN-DEST$ {: path:str :}
+   path STATUS-DIR-U
    begin dup REOPEN-PARENT-KEEP-U @ > while
       {: parent-u:n :}
-      path parent-u REMOVE-ISSUE-DIR
-      path parent-u STATUS-DIR-U
+      path STR:data parent-u >str REMOVE-ISSUE-DIR
+      path STR:data parent-u >str STATUS-DIR-U
    repeat drop ;
 : REOPEN-STAGE-ONE ( n -- )
    {: at:n :}
-   at REOPEN-INDEX F-PATH FIELD$ {: path:ptr pu:n :}
-   path pu [: 2dup FILE-BUF ISSUE-MAX FS:READ-ALL FILE-U ! ;] catch
-   dup E-FS-CAPACITY = if path pu E-ISSUE-TOO-LARGE PATH-THROW then
-   dup 0<> if throw then drop 2drop
+   at REOPEN-INDEX F-PATH FIELD$ {: path:str :}
+   path [: dup FILE-BUF ISSUE-MAX FS:READ-ALL FILE-U ! ;] catch
+   dup E-FS-CAPACITY = if path E-ISSUE-TOO-LARGE PATH-THROW then
+   dup 0<> if throw then drop drop
    FILE-U @ {: size:n :}
-   path pu RESERVE-ISSUE-SIBLING {: temp:ptr tu:n fd:n :}
-   tu 1024 >= if fd temp tu E-FS-CAPACITY TEMP-THROW then
-   temp at 1024 * REOPEN-BACKUP-PATHS + tu BYTE-COPY
-   tu at cells REOPEN-BACKUP-US + !
+   path RESERVE-ISSUE-SIBLING {: temp:str fd:n :}
+   temp STR:len 1024 >= if fd temp E-FS-CAPACITY TEMP-THROW then
+   temp STR:data at 1024 * REOPEN-BACKUP-PATHS + temp STR:len BYTE-COPY
+   temp STR:len at cells REOPEN-BACKUP-US + !
    0 begin dup size < while
       {: off:n :}
-      fd FILE-BUF off + size off - write {: count:n :}
-      count 0 <= if fd temp tu E-FS-IO TEMP-THROW then
+      fd FILE-BUF off + size off - >str write {: count:n :}
+      count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
-   fd FSYNC-CALL 0<> if fd temp tu E-FS-IO TEMP-THROW then
+   fd FSYNC-CALL 0<> if fd temp E-FS-IO TEMP-THROW then
    fd close
    1 REOPEN-BACKUPS +! ;
 : REOPEN-STAGE-ALL ( -- )
@@ -1958,8 +2000,8 @@ variable REOPEN-PARENT-KEEP-U
 \ covers the whole family; a reopen's nest, with outside set, only the members
 \ outside the archive, which it would carry in. The refusal names the top
 \ after the prefix.
-: CHECK-FAMILY-CLOSED ( ptr u8 n n bool -- )
-   {: pre:ptr pu:n idx:n outside:bool :}
+: CHECK-FAMILY-CLOSED ( str n bool -- )
+   {: pre:str idx:n outside:bool :}
    idx GATHER-FAMILY
    FAMILY-N @ 1 ?do
       i FAMILY @ dup outside CHECK-COVERS? over F-ERROR REC-CELL @ 0<> and
@@ -1970,7 +2012,7 @@ variable REOPEN-PARENT-KEEP-U
    loop
    FAMILY-N @ 1 ?do
       i FAMILY @ dup outside CHECK-COVERS? swap F-STATUS REC-CELL @ 2 <> and
-      if pre pu idx F-ID FIELD$ CHILDREN-OPEN-FAIL then
+      if pre idx F-ID FIELD$ CHILDREN-OPEN-FAIL then
    loop ;
 \ The archived task whose own folder a reopen of the task moves back, or the
 \ task itself when it lies bare at the archive root: the top whose family's
@@ -1980,7 +2022,7 @@ variable REOPEN-PARENT-KEEP-U
    idx REOPEN-ROOTS!
    ISSUE-N @ 0 ?do
       i F-ARCHIVED REC-CELL @ 0<> i OWN-FOLDER? and if
-         i F-PATH FIELD$ drop i OWN-FOLDER-U REOPEN-SOURCE$ STR= if i unloop exit then
+         i F-PATH FIELD$ STR:data i OWN-FOLDER-U >str REOPEN-SOURCE$ STR:= if i unloop exit then
       then
    loop idx ;
 \ Nests the reopened family's legacy folders, refusing first unless every
@@ -1998,8 +2040,8 @@ variable REOPEN-PARENT-KEEP-U
    idx REOPEN-ROOTS!
    idx REOPEN-TARGET ! status REOPEN-WANTED-STATUS !
    0 REOPEN-BACKUPS !
-   REOPEN-DEST$ {: dest:ptr du:n :}
-   dest du FS:SYMLINK? dest du FS:FILE? or dest du FS:DIR? or s" Issue already exists" ?FAIL
+   REOPEN-DEST$ {: dest:str :}
+   dest FS:SYMLINK? dest FS:FILE? or dest FS:DIR? or s" Issue already exists" ?FAIL
    REOPEN-ENSURE-DEST-PARENT
    REOPEN-SOURCE$ REOPEN-DEST$ RENAME-NOREPLACE-CAUSE
    dup 0<> if
@@ -2051,11 +2093,11 @@ variable STATUS-SAVE-IDX
    then {: moved:n :}
    status 2 = if
       CLOSED-TIME-U @ 0 > if
-         CLOSED-TIME CLOSED-TIME-U @ idx F-CLOSED FIELD!
+         CLOSED-TIME CLOSED-TIME-U @ >str idx F-CLOSED FIELD!
       else TIMESTAMP$ idx F-CLOSED FIELD! then
       1 idx F-CLOSED-PRESENT REC-CELL !
       REASON-PRESENT @ 0<> if
-         REASON-A @ REASON-U @ idx F-REASON FIELD!
+         REASON$ idx F-REASON FIELD!
          1 idx F-REASON-PRESENT REC-CELL !
       then
    else
@@ -2070,8 +2112,8 @@ variable STATUS-SAVE-IDX
       moved 1 = if idx UNARCHIVE-STATUS then
       code REPORT-FAILURE
    then ;
-: REASON-FLAG? ( ptr u8 n -- bool )
-   2dup s" -r" STR= -rot s" --reason" STR= or ;
+: REASON-FLAG? ( str -- bool )
+   dup s" -r" STR:= swap s" --reason" STR:= or ;
 : RESOLVE-ARG ( n -- n )
    {: arg:n :}
    arg script-argv$ RESOLVE ;
@@ -2085,12 +2127,12 @@ variable STATUS-SAVE-IDX
    SCAN-NAMES-U @ {: end-at:n :}
    begin-at begin dup end-at < while
       {: at:n :}
-      at SCANNED-NAME {: name:ptr nu:n next:n :}
-      name nu s" archive" STR= 0= if
-         SB-RESET s" .dots/" SB-APPEND name nu SB-APPEND SB$ PATH-ONE!
+      at SCANNED-NAME {: name:str next:n :}
+      name s" archive" STR:= 0= if
+         PB-RESET s" .dots/" PB-APPEND name PB-APPEND PB$ PATH-ONE!
          PATH-ONE$ FS:SYMLINK? 0= PATH-ONE$ FS:DIR? and if
-            SB-RESET PATH-ONE$ SB-APPEND 47 SB-APPEND-C name nu SB-APPEND
-            s" .md" SB-APPEND SB$ TRY-LSTAT-MODE MATCH option
+            PB-RESET PATH-ONE$ PB-APPEND 47 PB-APPEND-C name PB-APPEND
+            s" .md" PB-APPEND PB$ TRY-LSTAT-MODE MATCH option
                none OF 0 ENDOF
                some OF FS:S-IFMT and ENDOF
             ;MATCH FS:S-IFREG <> if true exit then
@@ -2112,7 +2154,7 @@ variable STATUS-SAVE-IDX
    begin ARG-I @ script-argc < while
       STATUS-MODE @ 2 = ARG-I @ script-argv$ REASON-FLAG? and
       NEXT-ARG? and if
-         TAKE-ARG REASON-U ! REASON-A ! 1 REASON-PRESENT !
+         TAKE-ARG str> REASON-U ! REASON-A ! 1 REASON-PRESENT !
       else
          STATUS-INDEX @ 1+ STATUS-ARGS-RESERVE
          ARG-I @ STATUS-INDEX @ STATUS-ARGS !
@@ -2125,8 +2167,8 @@ variable STATUS-SAVE-IDX
    STATUS-INDEX @ 0 ?do i STATUS-ARGS @ script-argv$ SCAN-KEY+ loop
    LOAD-STATUS-ISSUES
    STATUS-MODE @ 2 = if
-      TIMESTAMP$ {: ts:ptr tu:n :}
-      ts CLOSED-TIME tu BYTE-COPY tu CLOSED-TIME-U !
+      TIMESTAMP$ {: ts:str :}
+      ts STR:data CLOSED-TIME ts STR:len BYTE-COPY ts STR:len CLOSED-TIME-U !
    then
    STATUS-INDEX @ 0 ?do
       i STATUS-ARGS @ RESOLVE-ARG dup F-PATH FIELD$ FS:FILE? if dup PARSE-RECORD then
@@ -2138,10 +2180,10 @@ variable STATUS-SAVE-IDX
    0 REASON-U ! 0 REASON-PRESENT ! 0 CLOSED-TIME-U !
    2 ARG-I !
    begin ARG-I @ script-argc < while
-      ARG-I @ script-argv$ s" --status" STR= NEXT-ARG? and if
-         TAKE-ARG 2dup PARSE-STATUS dup -1 = if
-            drop s" Invalid status: " 2swap ISSUE-ERROR
-         then STATUS-MODE ! 2drop
+      ARG-I @ script-argv$ s" --status" STR:= NEXT-ARG? and if
+         TAKE-ARG dup PARSE-STATUS dup -1 = if
+            drop s" Invalid status: " swap ISSUE-ERROR
+         then STATUS-MODE ! drop
       then
       1 ARG-I +!
    repeat
@@ -2154,28 +2196,28 @@ variable STATUS-SAVE-IDX
 : REMOVE-DEEP-TREE ( n n -- )
    {: depth:n plen:n :}
    depth MAX-DEPTH 1- >= s" I/O error" ?FAIL
-   depth PATH-AT {: path:ptr :}
-   path plen FS:SYMLINK? if path plen REMOVE-ISSUE-FILE exit then
+   depth PATH-AT {: path:^ :}
+   path plen >str FS:SYMLINK? if path plen >str REMOVE-ISSUE-FILE exit then
    SCAN-NAMES-U @ {: begin-at:n :}
-   path plen [: GATHER-SCAN-NAME ;] FS-LIST:EACH
+   path plen >str [: GATHER-SCAN-NAME ;] FS-LIST:EACH
    SCAN-NAMES-U @ {: end-at:n :}
    begin-at begin dup end-at < while
       {: at:n :}
-      at SCANNED-NAME {: name:ptr nu:n next:n :}
-      path plen name nu depth 1+ PATH-AT PATH-JOIN {: child-u:n :}
-      depth 1+ PATH-AT {: child:ptr :}
-      child child-u FS:SYMLINK? if child child-u REMOVE-ISSUE-FILE else
-         child child-u FS:DIR? if depth 1+ child-u RECURSE
-         else child child-u REMOVE-ISSUE-FILE then
+      at SCANNED-NAME {: name:str next:n :}
+      path plen >str name depth 1+ PATH-AT PATH-JOIN {: child-u:n :}
+      depth 1+ PATH-AT child-u >str {: child:str :}
+      child FS:SYMLINK? if child REMOVE-ISSUE-FILE else
+         child FS:DIR? if depth 1+ child-u RECURSE
+         else child REMOVE-ISSUE-FILE then
       then
       next
    repeat drop
-   path plen REMOVE-ISSUE-DIR ;
-: REMOVE-ISSUE-TREE ( ptr u8 n -- )
-   {: path:ptr pu:n :}
+   path plen >str REMOVE-ISSUE-DIR ;
+: REMOVE-ISSUE-TREE ( str -- )
+   {: path:str :}
    0 SCAN-NAMES-U !
-   path 0 PATH-AT pu BYTE-COPY
-   0 pu REMOVE-DEEP-TREE ;
+   path STR:data 0 PATH-AT path STR:len BYTE-COPY
+   0 path STR:len REMOVE-DEEP-TREE ;
 : PURGE-COMMAND ( -- )
    s" .dots/archive" FS:SYMLINK? 0= if s" .dots/archive" MAKE-ISSUE-DIRS then
    s" .dots/archive" REMOVE-ISSUE-TREE
@@ -2185,28 +2227,28 @@ variable STATUS-SAVE-IDX
 : STRIP-FAMILY-REFERENCES ( n -- )
    {: idx:n :}
    idx F-ERROR REC-CELL @ 0<> if exit then
-   idx F-PATH FIELD$ nip 0= if exit then
+   idx F-PATH FIELD$ STR:len 0= if exit then
    idx IN-FAMILY? if exit then
    0 BLOCK-U ! 0 VALID !
-   idx F-BLOCKS FIELD$ {: blocks:ptr bu:n :}
-   0 begin dup bu < while
+   idx F-BLOCKS FIELD$ {: blocks:str :}
+   0 begin dup blocks STR:len < while
       {: at:n :}
-      blocks bu at NEXT-LINE drop {: block:ptr sz:n next:n :}
-      block sz FAMILY-ID? if 1 VALID !
-      else block sz BLOCK-ADD then
+      blocks at NEXT-LINE drop {: block:str next:n :}
+      block FAMILY-ID? if 1 VALID !
+      else block BLOCK-ADD then
       next
    repeat drop
    VALID @ 0<> if
-      0 BLOCK-BUF BLOCK-U @ idx F-BLOCKS FIELD!
+      0 BLOCK-BUF BLOCK-U @ >str idx F-BLOCKS FIELD!
       idx CHECK-PATH
       idx SAVE-RECORD
    then ;
 \ Removes the folder named after a task under base when the scan reads it: a
 \ directory, never a symlink, and never the archive.
-: RM-FOLDER ( ptr u8 n ptr u8 n -- )
-   {: base:ptr bu:n id:ptr iu:n :}
-   id iu s" archive" STR= if exit then
-   SB-RESET base bu SB-APPEND id iu SB-APPEND SB$ PATH-ONE!
+: RM-FOLDER ( str str -- )
+   {: base:str id:str :}
+   id s" archive" STR:= if exit then
+   PB-RESET base PB-APPEND id PB-APPEND PB$ PATH-ONE!
    PATH-ONE$ TRY-LSTAT-MODE MATCH option
       none OF false ENDOF
       some OF FS:S-IFMT and FS:S-IFDIR = ENDOF
@@ -2216,22 +2258,22 @@ variable STATUS-SAVE-IDX
 \ .dots.
 : RM-LEGACY ( n -- )
    {: idx:n :}
-   idx F-ID FIELD$ {: id:ptr iu:n :}
-   idx F-ARCHIVED REC-CELL @ 0<> if s" .dots/archive/" id iu RM-FOLDER then
-   s" .dots/" id iu RM-FOLDER ;
+   idx F-ID FIELD$ {: id:str :}
+   idx F-ARCHIVED REC-CELL @ 0<> if s" .dots/archive/" id RM-FOLDER then
+   s" .dots/" id RM-FOLDER ;
 \ A task goes with its family: its own folder, or else its file, and every
 \ member's legacy folders, which hold the rest of the family. The references to
 \ the family go first.
 : RM-ONE ( n -- )
    {: idx:n :}
    \ An operand an earlier operand's family removed is done.
-   idx F-PATH FIELD$ nip 0= if exit then
+   idx F-PATH FIELD$ STR:len 0= if exit then
    idx CHECK-PATH
    idx GATHER-FAMILY
    ISSUE-N @ 0 ?do i STRIP-FAMILY-REFERENCES loop
-   idx F-PATH FIELD$ {: path:ptr pu:n :}
+   idx F-PATH FIELD$ {: path:str :}
    idx OWN-FOLDER-U {: own-u:n :}
-   own-u 0 > if path own-u REMOVE-ISSUE-TREE else path pu REMOVE-ISSUE-FILE then
+   own-u 0 > if path STR:data own-u >str REMOVE-ISSUE-TREE else path REMOVE-ISSUE-FILE then
    FAMILY-N @ 0 ?do i FAMILY @ RM-LEGACY loop
    FAMILY-N @ 0 ?do i FAMILY @ F-PATH FIELD-EMPTY loop ;
 : RM-COMMAND ( -- )
@@ -2241,7 +2283,7 @@ variable STATUS-SAVE-IDX
    script-argc 1 ?do i RESOLVE-ARG RM-ONE loop ;
 : TREE-HELP ( -- )
    s\" Usage: dot tree [id]\n\nShow dot hierarchy.\n\nWithout arguments: shows all open root dots and their children.\nWith id: shows that specific dot's tree (including closed children).\n\nExamples:\n  dot tree                    Show all open root dots\n  dot tree my-project         Show specific dot and its children\n" DOT-IO:PRINT ;
-: STATUS-SYMBOL ( n -- ptr u8 n )
+: STATUS-SYMBOL ( n -- str )
    dup 0 = if drop s" ○" exit then
    dup 1 = if drop s" >" exit then
    drop s" ✓" ;
@@ -2262,16 +2304,16 @@ variable TREE-CAP
 : TREE-FIELD ( n -- n ) PATH-KEYS = if F-PATH else F-ID then ;
 \ The slot of table holding key, or the empty slot where key belongs. The
 \ capacity exceeds the record count, so an empty slot ends every probe.
-: TREE-FIND ( ptr u8 n n -- n )
-   {: key:ptr ku:n table:n :}
+: TREE-FIND ( str n -- n )
+   {: key:str table:n :}
    table TREE-FIELD {: field:n :}
    TREE-CAP @ 1- {: mask:n :}
-   key ku STR-HASH mask and begin
+   key STR-HASH mask and begin
       {: at:n :}
       at 2 * table + {: slot:n :}
       slot TREE-SLOT @ {: rec:n :}
       rec 0= if slot exit then
-      rec 1- field FIELD$ key ku STR= if slot exit then
+      rec 1- field FIELD$ key STR:= if slot exit then
       at 1+ mask and
    again ;
 : TREE-ADD ( n n -- )
@@ -2279,7 +2321,7 @@ variable TREE-CAP
    idx table TREE-FIELD FIELD$ table TREE-FIND {: slot:n :}
    slot TREE-SLOT @ 0= if idx 1+ slot TREE-SLOT ! then ;
 \ The first record with key in table, or -1.
-: TREE-GET ( ptr u8 n n -- n ) TREE-FIND TREE-SLOT @ 1- ;
+: TREE-GET ( str n -- n ) TREE-FIND TREE-SLOT @ 1- ;
 : TREE-CHILD? ( n -- bool )
    {: idx:n :}
    idx F-ERROR REC-CELL @ 0= idx F-ARCHIVED REC-CELL @ 0= and
@@ -2292,13 +2334,13 @@ variable TREE-CAP
 : TREE-PARENT ( n -- n )
    {: idx:n :}
    idx TREE-CHILD? 0= if -1 exit then
-   idx F-PATH FIELD$ {: path:ptr pu:n :}
-   path pu STATUS-DIR-U {: dir-u:n :}
-   idx OWN-FOLDER? if path dir-u STATUS-DIR-U else dir-u then {: at-u:n :}
-   SB-RESET path at-u SB-APPEND 47 SB-APPEND-C
-   idx F-PARENT FIELD$ SB-APPEND s" .md" SB-APPEND SB$ PATH-KEYS TREE-GET
+   idx F-PATH FIELD$ {: path:str :}
+   path STATUS-DIR-U {: dir-u:n :}
+   idx OWN-FOLDER? if path STR:data dir-u >str STATUS-DIR-U else dir-u then {: at-u:n :}
+   PB-RESET path STR:data at-u >str PB-APPEND 47 PB-APPEND-C
+   idx F-PARENT FIELD$ PB-APPEND s" .md" PB-APPEND PB$ PATH-KEYS TREE-GET
    dup 0 >= if exit then drop
-   path at-u STATUS-DIR-U s" .dots" nip <> if -1 exit then
+   path STR:data at-u >str STATUS-DIR-U s" .dots" STR:len <> if -1 exit then
    idx F-PARENT FIELD$ ID-KEYS TREE-GET ;
 \ Legacy parents can close a loop in a hand-made store: `.dots/p/x.md` beside
 \ `.dots/x/p.md`. Walking up from each record in ORDER, a walk that meets its
@@ -2390,7 +2432,7 @@ variable TREE-CAP
       PRINT-TREE-ROOT exit
    then
    ISSUE-N @ 0 ?do i ORDER @ dup TREE-ROOT? if PRINT-TREE-ROOT else drop then loop ;
-FUNCTION: STDERR-WRITE write ( n ptr u8 n -- n ) ;FUNCTION
+FUNCTION: STDERR-WRITE write ( n str -- n ) ;FUNCTION
 create OLD-ID-ROW ID-MAX allot
 variable OLD-ID-U
 create NEW-ID-ROW ID-MAX allot
@@ -2398,16 +2440,16 @@ variable NEW-ID-U
 variable LAST-DASH
 variable SLUG-RENAMED
 variable SLUG-CHANGED
-: OLD-ID! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u ID-MAX > s" Invalid issue id" ?FAIL
-   a OLD-ID-ROW u BYTE-COPY u OLD-ID-U ! ;
-: OLD-ID$ ( -- ptr u8 n ) OLD-ID-ROW OLD-ID-U @ ;
-: NEW-ID! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u ID-MAX > s" Invalid issue id" ?FAIL
-   a NEW-ID-ROW u BYTE-COPY u NEW-ID-U ! ;
-: RENAMED-ID$ ( -- ptr u8 n ) NEW-ID-ROW NEW-ID-U @ ;
+: OLD-ID! ( str -- )
+   {: a:str :}
+   a STR:len ID-MAX > s" Invalid issue id" ?FAIL
+   a STR:data OLD-ID-ROW a STR:len BYTE-COPY a STR:len OLD-ID-U ! ;
+: OLD-ID$ ( -- str ) OLD-ID-ROW OLD-ID-U @ >str ;
+: NEW-ID! ( str -- )
+   {: a:str :}
+   a STR:len ID-MAX > s" Invalid issue id" ?FAIL
+   a STR:data NEW-ID-ROW a STR:len BYTE-COPY a STR:len NEW-ID-U ! ;
+: RENAMED-ID$ ( -- str ) NEW-ID-ROW NEW-ID-U @ >str ;
 : HEX? ( n -- bool )
    dup 48 >= over 57 <= and swap
    dup 65 >= over 70 <= and swap
@@ -2424,14 +2466,14 @@ variable SLUG-CHANGED
          OLD-ID-ROW LAST-DASH @ 1+ + HEX-ROW 8 BYTE-COPY exit
       then
    then
-   RANDOM-SUFFIX drop HEX-ROW 8 BYTE-COPY ;
+   RANDOM-SUFFIX STR:data HEX-ROW 8 BYTE-COPY ;
 : SLUG-NEW-ID ( n -- )
    {: idx:n :}
-   idx F-TITLE FIELD$ SLUGIFY$ 2drop
+   idx F-TITLE FIELD$ SLUGIFY$ drop
    SLUG-SUFFIX
    SB-RESET PREFIX$ SB-APPEND 45 SB-APPEND-C
-   SLUG-ROW SLUG-U @ SB-APPEND 45 SB-APPEND-C
-   HEX-ROW 8 SB-APPEND SB$ NEW-ID! ;
+   SLUG-ROW SLUG-U @ >str SB-APPEND 45 SB-APPEND-C
+   HEX-ROW 8 >str SB-APPEND SB$ NEW-ID! ;
 variable SLUG-LAST-SLASH
 variable SLUG-PARENT-SLASH
 variable SLUG-FOLDER
@@ -2449,36 +2491,36 @@ DYNAMIC-BUFFER SLUG-TXN n
 DYNAMIC-BUFFER SLUG-PATHS u8
 variable SLUG-PATH-U
 -92001 constant E-SLUG-COLLISION
-: SLUG-CELL ( n n -- ptr n )
+: SLUG-CELL ( n n -- ^n )
    {: idx:n field:n :}
    idx SLUG-TXN-CELLS * field + SLUG-TXN ;
-: SLUG-STORE ( ptr u8 n n n -- )
-   {: a:ptr u:n idx:n field:n :}
-   SLUG-PATH-U @ u + 1+ SLUG-PATHS-RESERVE
+: SLUG-STORE ( str n n -- )
+   {: a:str idx:n field:n :}
+   SLUG-PATH-U @ a STR:len + 1+ SLUG-PATHS-RESERVE
    SLUG-PATH-U @ idx field SLUG-CELL !
-   u idx field 1+ SLUG-CELL !
-   a SLUG-PATH-U @ SLUG-PATHS u BYTE-COPY
-   SLUG-PATH-U @ u + SLUG-PATH-U ! ;
-: SLUG-STORED$ ( n n -- ptr u8 n )
+   a STR:len idx field 1+ SLUG-CELL !
+   a STR:data SLUG-PATH-U @ SLUG-PATHS a STR:len BYTE-COPY
+   SLUG-PATH-U @ a STR:len + SLUG-PATH-U ! ;
+: SLUG-STORED$ ( n n -- str )
    {: idx:n field:n :}
    idx field SLUG-CELL @ SLUG-PATHS
-   idx field 1+ SLUG-CELL @ ;
+   idx field 1+ SLUG-CELL @ >str ;
 : SLUG-INIT ( -- )
    ISSUE-N @ SLUG-TXN-CELLS * SLUG-TXN-RESERVE
    ISSUE-N @ SLUG-TXN-CELLS * 0 ?do 0 i SLUG-TXN ! loop
    0 SLUG-PATH-U ! 0 SLUG-FOLDER-MOVED ! 0 SLUG-CHILD-MOVED !
    ISSUE-N @ 0 ?do i F-PATH FIELD$ i 0 SLUG-STORE loop ;
-: SLUG-REBASE-RECORDS ( ptr u8 n ptr u8 n -- )
-   {: old-dir:ptr old-u:n new-dir:ptr new-u:n :}
+: SLUG-REBASE-RECORDS ( str str -- )
+   {: old-dir:str new-dir:str :}
    ISSUE-N @ 0 ?do
-      i F-PATH FIELD$ {: old-path:ptr path-u:n :}
-      old-path path-u old-dir old-u STARTS-WITH?
-      path-u old-u > and if
-         old-path old-u + c@ 47 = if
-            SB-RESET new-dir new-u SB-APPEND
-            old-path old-u + path-u old-u - SB-APPEND SB$
+      i F-PATH FIELD$ {: old-path:str :}
+      old-path old-dir STR:STARTS-WITH?
+      old-path STR:len old-dir STR:len > and if
+         old-path STR:data old-dir STR:len + c@ 47 = if
+            PB-RESET new-dir PB-APPEND
+            old-path STR:data old-dir STR:len + old-path STR:len old-dir STR:len - >str PB-APPEND PB$
             i F-PATH FIELD!
-            i F-PARENT FIELD$ OLD-ID$ STR= if
+            i F-PARENT FIELD$ OLD-ID$ STR:= if
                RENAMED-ID$ i F-PARENT FIELD!
             then
          then
@@ -2498,33 +2540,32 @@ variable SLUG-PATH-U
    SLUG-LAST-SLASH @ -1 = s" Missing issue file or directory in .dots" ?FAIL
    \ The task's own folder lies inside its partition, never .dots/archive.
    idx F-ARCHIVED REC-CELL @ 0<> if s" .dots/archive/" else s" .dots/" then
-   nip {: base-u:n :}
+   STR:len {: base-u:n :}
    SLUG-PARENT-SLASH @ 1+ base-u >= if
       PATH-ONE SLUG-PARENT-SLASH @ 1+ +
-      SLUG-LAST-SLASH @ SLUG-PARENT-SLASH @ - 1-
-      OLD-ID$ STR= if
-         PATH-ONE SLUG-LAST-SLASH @ FS:DIR? if
+      SLUG-LAST-SLASH @ SLUG-PARENT-SLASH @ - 1- >str
+      OLD-ID$ STR:= if
+         PATH-ONE SLUG-LAST-SLASH @ >str FS:DIR? if
             1 SLUG-FOLDER !
-            SB-RESET PATH-ONE SLUG-PARENT-SLASH @ 1+ SB-APPEND
-            RENAMED-ID$ SB-APPEND SB$ PATH-TWO!
+            PB-RESET PATH-ONE SLUG-PARENT-SLASH @ 1+ >str PB-APPEND
+            RENAMED-ID$ PB-APPEND PB$ PATH-TWO!
             exit
          then
       then
    then
-   SB-RESET PATH-ONE SLUG-LAST-SLASH @ 1+ SB-APPEND
-   RENAMED-ID$ SB-APPEND s" .md" SB-APPEND SB$ PATH-TWO! ;
-: SLUG-CHILD-FROM$ ( -- ptr u8 n ) SLUG-CHILD-FROM SLUG-CHILD-FROM-U @ ;
-: SLUG-CHILD-TO$ ( -- ptr u8 n ) SLUG-CHILD-TO SLUG-CHILD-TO-U @ ;
-: SLUG-CHILD-PATH ( ptr u8 n ptr u8 -- n )
-   {: id:ptr iu:n row:ptr :}
-   SB-RESET s" .dots/" SB-APPEND id iu SB-APPEND SB$ {: path:ptr pu:n :}
-   pu PATH-CAP > s" I/O error" ?FAIL
-   path row pu BYTE-COPY pu ;
+   PB-RESET PATH-ONE SLUG-LAST-SLASH @ 1+ >str PB-APPEND
+   RENAMED-ID$ PB-APPEND s" .md" PB-APPEND PB$ PATH-TWO! ;
+: SLUG-CHILD-FROM$ ( -- str ) SLUG-CHILD-FROM SLUG-CHILD-FROM-U @ >str ;
+: SLUG-CHILD-TO$ ( -- str ) SLUG-CHILD-TO SLUG-CHILD-TO-U @ >str ;
+: SLUG-CHILD-PATH ( str ^u8 -- n )
+   {: id:str row:^ :}
+   PB-RESET s" .dots/" PB-APPEND id PB-APPEND PB$ {: path:str :}
+   path STR:data row path STR:len BYTE-COPY path STR:len ;
 \ A task with the old ID inside the folder owns it: SLUG-PLAN-PATH moves a
 \ task's own folder, and a duplicate ID keeps its folder.
 : SLUG-CHILD-OWNED? ( -- bool )
    ISSUE-N @ 0 ?do
-      i F-ID FIELD$ OLD-ID$ STR= if
+      i F-ID FIELD$ OLD-ID$ STR:= if
          i F-PATH FIELD$ SLUG-CHILD-FROM$ STATUS-UNDER? if true unloop exit then
       then
    loop false ;
@@ -2532,7 +2573,7 @@ variable SLUG-PATH-U
 \ its own file lived, takes the new ID with the task. The archive directory is
 \ never a child folder.
 : SLUG-CHILD-MOVES? ( -- bool )
-   SLUG-CHILD-FROM$ s" .dots/archive" STR= if false exit then
+   SLUG-CHILD-FROM$ s" .dots/archive" STR:= if false exit then
    SLUG-CHILD-FROM$ FS:SYMLINK? if false exit then
    SLUG-CHILD-FROM$ FS:DIR? 0= if false exit then
    SLUG-CHILD-OWNED? 0= ;
@@ -2546,24 +2587,24 @@ variable SLUG-PATH-U
    false ;
 : SLUG-OLD-REMAINS? ( -- bool )
    ISSUE-N @ 0 ?do
-      i F-ID FIELD$ OLD-ID$ STR= if true unloop exit then
+      i F-ID FIELD$ OLD-ID$ STR:= if true unloop exit then
    loop false ;
 : SLUG-REWRITE-BLOCKS ( n -- )
    {: idx:n :}
    idx F-ERROR REC-CELL @ 0<> if exit then
    0 BLOCK-U ! 0 SLUG-CHANGED !
-   idx F-BLOCKS FIELD$ {: blocks:ptr bu:n :}
-   0 begin dup bu < while
+   idx F-BLOCKS FIELD$ {: blocks:str :}
+   0 begin dup blocks STR:len < while
       {: at:n :}
-      blocks bu at NEXT-LINE drop {: block:ptr sz:n next:n :}
-      block sz OLD-ID$ STR= if
+      blocks at NEXT-LINE drop {: block:str next:n :}
+      block OLD-ID$ STR:= if
          SLUG-KEEP-OLD @ 0<> if OLD-ID$ BLOCK-ADD then
          RENAMED-ID$ BLOCK-ADD 1 SLUG-CHANGED !
-      else block sz BLOCK-ADD then
+      else block BLOCK-ADD then
       next
    repeat drop
    SLUG-CHANGED @ 0<> if
-      0 BLOCK-BUF BLOCK-U @ idx F-BLOCKS FIELD!
+      0 BLOCK-BUF BLOCK-U @ >str idx F-BLOCKS FIELD!
       1 idx 7 SLUG-CELL !
    then ;
 : SLUG-PREPARE ( -- )
@@ -2572,9 +2613,9 @@ variable SLUG-PATH-U
       SLUG-CHILD-FROM$ SLUG-CHILD-TO$ SLUG-REBASE-RECORDS
    then
    SLUG-FOLDER @ 0<> if
-      PATH-ONE SLUG-LAST-SLASH @ PATH-TWO$ SLUG-REBASE-RECORDS
-      SB-RESET PATH-TWO$ SB-APPEND 47 SB-APPEND-C
-      RENAMED-ID$ SB-APPEND s" .md" SB-APPEND SB$
+      PATH-ONE SLUG-LAST-SLASH @ >str PATH-TWO$ SLUG-REBASE-RECORDS
+      PB-RESET PATH-TWO$ PB-APPEND 47 PB-APPEND-C
+      RENAMED-ID$ PB-APPEND s" .md" PB-APPEND PB$
       SLUG-IDX @ F-PATH FIELD!
    else PATH-TWO$ SLUG-IDX @ F-PATH FIELD! then
    SLUG-OLD-REMAINS? if 1 else 0 then SLUG-KEEP-OLD !
@@ -2582,14 +2623,14 @@ variable SLUG-PATH-U
    1 SLUG-IDX @ 7 SLUG-CELL ! ;
 : SLUG-STAGE-ONE ( n -- )
    {: idx:n :}
-   idx 0 SLUG-STORED$ RESERVE-ISSUE-SIBLING {: stage:ptr su:n stage-fd:n :}
+   idx 0 SLUG-STORED$ RESERVE-ISSUE-SIBLING {: stage:str stage-fd:n :}
    stage-fd close
-   stage su idx 2 SLUG-STORE
+   stage idx 2 SLUG-STORE
    idx SERIALIZE
    idx 2 SLUG-STORED$ OUT$ WRITE-ATOMIC-THROW
-   idx 0 SLUG-STORED$ RESERVE-ISSUE-SIBLING {: backup:ptr bu:n backup-fd:n :}
+   idx 0 SLUG-STORED$ RESERVE-ISSUE-SIBLING {: backup:str backup-fd:n :}
    backup-fd close
-   backup bu idx 4 SLUG-STORE ;
+   backup idx 4 SLUG-STORE ;
 : SLUG-STAGE ( -- )
    ISSUE-N @ 0 ?do
       i 7 SLUG-CELL @ 0<> if
@@ -2597,40 +2638,40 @@ variable SLUG-PATH-U
          i SLUG-STAGE-ONE
       then
    loop ;
-: SLUG-RENAME-NOREPLACE-THROW ( ptr u8 n ptr u8 n -- )
+: SLUG-RENAME-NOREPLACE-THROW ( str str -- )
    RENAME-NOREPLACE-CAUSE
    dup FS-EXISTS = if drop E-SLUG-COLLISION throw then
    dup FS-DIR-NOT-EMPTY = if drop E-SLUG-COLLISION throw then
    dup FS-ACCESS-DENIED = if drop E-ISSUE-PERMISSION throw then
    dup 0<> if drop E-FS-IO throw else drop then ;
-: SLUG-RENAME-BACKUP ( ptr u8 n ptr u8 n -- )
+: SLUG-RENAME-BACKUP ( str str -- )
    RENAME-CAUSE dup FS-ACCESS-DENIED = if drop E-ISSUE-PERMISSION throw then
    dup 0<> if drop E-FS-IO throw else drop then ;
-: SLUG-UNLINK ( ptr u8 n -- )
+: SLUG-UNLINK ( str -- )
    FS:>PATHZ UNLINK-CALL FS-CAUSE
    dup 2 = if drop exit then
    dup FS-ACCESS-DENIED = if drop E-ISSUE-PERMISSION throw then
    dup 0<> if drop E-FS-IO throw else drop then ;
-: SLUG-REBASE-STORED ( n n ptr u8 n ptr u8 n -- )
-   {: idx:n field:n old:ptr ou:n new:ptr nu:n :}
-   idx field SLUG-STORED$ {: path:ptr pu:n :}
-   path pu old ou STATUS-UNDER? if
-      SB-RESET new nu SB-APPEND path ou + pu ou - SB-APPEND SB$
+: SLUG-REBASE-STORED ( n n str str -- )
+   {: idx:n field:n old:str new:str :}
+   idx field SLUG-STORED$ {: path:str :}
+   path old STATUS-UNDER? if
+      PB-RESET new PB-APPEND path STR:data old STR:len + path STR:len old STR:len - >str PB-APPEND PB$
       idx field SLUG-STORE
    then ;
 \ Staged and backup files sit beside the originals and move with a folder.
-: SLUG-REBASE-STAGED ( ptr u8 n ptr u8 n -- )
-   {: old:ptr ou:n new:ptr nu:n :}
+: SLUG-REBASE-STAGED ( str str -- )
+   {: old:str new:str :}
    ISSUE-N @ 0 ?do
-      i 0 old ou new nu SLUG-REBASE-STORED
-      i 2 old ou new nu SLUG-REBASE-STORED
-      i 4 old ou new nu SLUG-REBASE-STORED
+      i 0 old new SLUG-REBASE-STORED
+      i 2 old new SLUG-REBASE-STORED
+      i 4 old new SLUG-REBASE-STORED
    loop ;
 : SLUG-MOVE-FOLDERS ( -- )
    SLUG-FOLDER @ 0<> if
-      PATH-ONE SLUG-LAST-SLASH @ PATH-TWO$ SLUG-RENAME-NOREPLACE-THROW
+      PATH-ONE SLUG-LAST-SLASH @ >str PATH-TWO$ SLUG-RENAME-NOREPLACE-THROW
       1 SLUG-FOLDER-MOVED !
-      PATH-ONE SLUG-LAST-SLASH @ PATH-TWO$ SLUG-REBASE-STAGED
+      PATH-ONE SLUG-LAST-SLASH @ >str PATH-TWO$ SLUG-REBASE-STAGED
    then
    SLUG-CHILD-FOLDER @ 0<> if
       SLUG-CHILD-FROM$ SLUG-CHILD-TO$ SLUG-RENAME-NOREPLACE-THROW
@@ -2642,7 +2683,7 @@ variable SLUG-PATH-U
       SLUG-CHILD-TO$ SLUG-CHILD-FROM$ SLUG-RENAME-NOREPLACE-THROW
    then
    SLUG-FOLDER-MOVED @ 0<> if
-      PATH-TWO$ PATH-ONE SLUG-LAST-SLASH @ SLUG-RENAME-NOREPLACE-THROW
+      PATH-TWO$ PATH-ONE SLUG-LAST-SLASH @ >str SLUG-RENAME-NOREPLACE-THROW
    then ;
 : SLUG-COMMIT ( -- )
    SLUG-MOVE-FOLDERS
@@ -2661,8 +2702,8 @@ variable SLUG-PATH-U
          i 6 SLUG-CELL @ 0<> if
             i 4 SLUG-STORED$ i 0 SLUG-STORED$ SLUG-RENAME-NOREPLACE-THROW
          then
-         i 2 SLUG-STORED$ nip 0<> if i 2 SLUG-STORED$ SLUG-UNLINK then
-         i 4 SLUG-STORED$ nip 0<> if i 4 SLUG-STORED$ SLUG-UNLINK then
+         i 2 SLUG-STORED$ STR:len 0<> if i 2 SLUG-STORED$ SLUG-UNLINK then
+         i 4 SLUG-STORED$ STR:len 0<> if i 4 SLUG-STORED$ SLUG-UNLINK then
       then
    loop
    SLUG-RESTORE-FOLDERS ;
@@ -2677,13 +2718,13 @@ variable SLUG-PATH-U
    SB-RESET s" Skipping " SB-APPEND OLD-ID$ SB-APPEND
    s" : new ID " SB-APPEND RENAMED-ID$ SB-APPEND
    s"  already exists" SB-APPEND 10 SB-APPEND-C
-   SB$ 2 -rot STDERR-WRITE drop ;
+   SB$ 2 swap STDERR-WRITE drop ;
 : SLUGIFY-ONE ( n -- )
    {: idx:n :}
    idx F-ERROR REC-CELL @ 0<> if exit then
    idx F-ID FIELD$ OLD-ID!
    idx SLUG-NEW-ID
-   OLD-ID$ RENAMED-ID$ STR= if exit then
+   OLD-ID$ RENAMED-ID$ STR:= if exit then
    RENAMED-ID$ CREATABLE-ID? 0= s" Invalid issue id" ?FAIL
    RENAMED-ID$ FIND-EXACT -1 <> if SLUG-SKIP exit then
    idx F-PATH FIELD$ FS:FILE? 0= s" Issue not found" ?FAIL
@@ -2698,7 +2739,7 @@ variable SLUG-PATH-U
       code REPORT-FAILURE
    then
    [: SLUG-CLEANUP ;] catch dup 0<> if
-      drop s" Warning: temporary cleanup failed" 2 -rot STDERR-WRITE drop
+      drop s" Warning: temporary cleanup failed" 2 swap STDERR-WRITE drop
    else drop then
    OLD-ID$ DOT-IO:PRINT s"  -> " DOT-IO:PRINT RENAMED-ID$ DOT-IO:PRINTLN
    1 SLUG-RENAMED +! ;
@@ -2706,21 +2747,22 @@ create GIT-EXEC-ROW PATH-CAP allot
 : GIT-ADD-DOTS ( -- )
    STORE? 0= if exit then
    s" .git" FS:EXISTS? 0= if exit then
-   s" git" >LEN GIT-EXEC-ROW FIND-EXECUTABLE MATCH option
-      none OF s\" Warning: git not found; .dots not staged\n" 2 -rot STDERR-WRITE drop ENDOF
-      some OF {: path-u:len :}
+   s" git" GIT-EXEC-ROW FIND-EXECUTABLE MATCH option
+      none OF s\" Warning: git not found; .dots not staged\n" 2 swap STDERR-WRITE drop ENDOF
+      some OF {: path-u:n :}
          PROC-ARGV-RESET
-         s" add" >LEN PROC-ARGV+
-         s" .dots" >LEN PROC-ARGV+
+         s" add" PROC-ARGV+
+         s" .dots" PROC-ARGV+
          s" /dev/null" FS:>PATHZ FS:O-WRONLY FS:MODE-0644 open {: sink:n :}
-         GIT-EXEC-ROW path-u -1 >FD sink >FD sink >FD PROC-RUN-ARGV-IO-RC
+         PROC-ENV-INHERIT-MISSING
+         GIT-EXEC-ROW path-u >str -1 >FD sink >FD sink >FD PROC-RUN-ARGV-ENV-IO-RC
          sink close
          MATCH result
             ok OF drop ENDOF
             err OF
                SB-RESET s" Warning: git add failed with exit code " SB-APPEND
                FMT:SB-INT 10 SB-APPEND-C
-               SB$ 2 -rot STDERR-WRITE drop
+               SB$ 2 swap STDERR-WRITE drop
             ENDOF
          ;MATCH
       ENDOF
@@ -2734,11 +2776,76 @@ create GIT-EXEC-ROW PATH-CAP allot
    s" Slugified " DOT-IO:PRINT SLUG-RENAMED @ DOT-IO:INT s"  issue(s)" DOT-IO:PRINTLN
    GIT-ADD-DOTS ;
 
-\ JSONL migration reads each line through a JSONL cursor, which keeps the line
-\ live until every typed field and dependency has been decoded; the cursor
-\ closes itself at end of input.
-TYPED-VARIABLE JSONL-CURSOR JSONL:cursor
+\ JSONL migration reads its file in JSONL-BLOCK-BYTES blocks and frames each
+\ nonempty line, CR kept, in JSONL-LINE, which stays live until every typed
+\ field and dependency has been decoded; a final line needs no LF. The file
+\ closes at end of input and after any failure.
+-91004 constant E-JSONL-LIMIT
+1048575 constant JSONL-LINE-MAX
+8192 constant JSONL-BLOCK-BYTES
+create JSONL-BLOCK JSONL-BLOCK-BYTES allot
+DYNAMIC-BUFFER JSONL-LINE u8
+variable JSONL-LINE-U
+variable JSONL-POS
+variable JSONL-END
+variable JSONL-FD
+variable JSONL-LIVE
+TYPED-VARIABLE JSONL-READER JSON:cursor
+TYPED-VARIABLE JSONL-STR-VEC ^VEC:vector<u8>
 create JSONL-DECODE-BUF 1048576 allot
+\ A failed close ends dot: the descriptor is released before close reports.
+: JSONL-CLOSE ( -- )
+   JSONL-LIVE @ 0= if exit then
+   0 JSONL-LIVE !
+   JSONL-FD @ close-rc 0<> if
+      s" jsonl: close failed" EXIT-STATUS:SYSTEM die
+   then
+   JSONL-READER JSON:READ-DISPOSE ;
+: JSONL-OPEN ( str -- )
+   FS:>PATHZ open-rd {: fd:n :}
+   fd 0 < if E-FS-OPEN throw then
+   fd JSONL-FD ! 0 JSONL-POS ! 0 JSONL-END ! 1 JSONL-LIVE ! ;
+\ Only a zero read is the end.
+: JSONL-FILL ( -- bool )
+   JSONL-FD @ JSONL-BLOCK JSONL-BLOCK-BYTES SPAN:MAKE read {: got:n :}
+   got 0 < if E-FS-IO throw then
+   0 JSONL-POS ! got JSONL-END !
+   got 0 > ;
+: JSONL-APPEND ( str -- )
+   {: seg:str :}
+   JSONL-LINE-U @ seg STR:len + {: size:n :}
+   size JSONL-LINE-MAX > if E-JSONL-LIMIT throw then
+   size 1+ JSONL-LINE-RESERVE
+   seg STR:data JSONL-LINE-U @ JSONL-LINE seg STR:len BYTE-COPY
+   size JSONL-LINE-U ! ;
+\ STR:SPLIT-NEXT answers end+1 as the next position of a segment the block
+\ ends before its LF.
+: JSONL-FRAME ( -- )
+   begin
+      JSONL-POS @ JSONL-END @ >= if JSONL-FILL 0= if exit then then
+      JSONL-BLOCK JSONL-END @ >str 10 JSONL-POS @ STR:SPLIT-NEXT drop
+      {: seg:str next:n :}
+      seg JSONL-APPEND
+      next JSONL-END @ > if
+         JSONL-END @ JSONL-POS !
+      else
+         next JSONL-POS !
+         JSONL-LINE-U @ 0 > if exit then
+      then
+   again ;
+\ The next nonempty line into JSONL-LINE, or false at the end of input.
+: JSONL-NEXT ( -- bool )
+   0 JSONL-LINE-U !
+   [: JSONL-FRAME ;] catch {: code:n :}
+   code 0<> if JSONL-CLOSE code throw then
+   JSONL-LINE-U @ 0 > if true exit then
+   JSONL-CLOSE false ;
+\ The vector JSON:READ-STR decodes into, made at its first use.
+: JSONL-DECODED ( -- ^VEC:vector<u8> )
+   JSONL-STR-VEC @ NULL-PTR = if
+      HEAP:ALLOCATOR 0 [type] u8 VEC:NEW JSONL-STR-VEC !
+   then
+   JSONL-STR-VEC @ ;
 DYNAMIC-BUFFER IMPORT-DEP-BUF u8
 variable IMPORT-IDX
 variable IMPORT-DEP-U
@@ -2769,7 +2876,7 @@ variable JSONL-DEP-SEEN
 
 : JSONL-MALFORMED ( JSON:reader -- ) JSON:READ-CLOSE E-JSON-READ-MALFORMED throw ;
 : JSONL-START ( -- JSON:reader )
-   JSONL-CURSOR JSONL:READER
+   JSONL-READER 0 JSONL-LINE JSONL-LINE-U @ >str JSON:READ-INIT
    JSON:READ-NEXT JSON:T-OBJ <> if JSONL-MALFORMED then ;
 : JSONL-VALIDATE ( -- )
    0 JSONL-SEEN !
@@ -2783,11 +2890,11 @@ variable JSONL-DEP-SEEN
    repeat drop
    JSON:READ-NEXT JSON:T-END <> if JSONL-MALFORMED then
    JSON:READ-CLOSE ;
-: JSONL-FIND ( ptr u8 n -- JSON:reader bool )
-   {: key:ptr ku:n :}
-   JSONL-START key ku JSON:READ-FIND-KEY ;
+: JSONL-FIND ( str -- JSON:reader bool )
+   {: key:str :}
+   JSONL-START key JSON:READ-FIND-KEY ;
 variable JSONL-BYTE-U
-: JSONL-BYTE-VALUE ( ptr u8 n -- n )
+: JSONL-BYTE-VALUE ( str -- n )
    DECIMAL:EXACT MATCH option
       none OF E-JSON-READ-MALFORMED throw ENDOF
       some OF ENDOF
@@ -2796,9 +2903,7 @@ variable JSONL-BYTE-U
 : JSONL-BYTE-ELEM ( JSON:reader -- JSON:reader n )
    JSON:READ-TOKEN {: kind:n :}
    kind JSON:T-STR = if
-      JSONL-DECODE-BUF JSONL-BYTE-U @ +
-      1048576 JSONL-BYTE-U @ - JSON:READ-STR {: size:n :}
-      JSONL-DECODE-BUF JSONL-BYTE-U @ + size JSONL-BYTE-VALUE exit
+      JSONL-DECODED JSON:READ-STR JSONL-BYTE-VALUE exit
    then
    kind JSON:T-INT = kind JSON:T-FLOAT = or if
       JSON:READ-SPAN$ JSONL-BYTE-VALUE exit
@@ -2812,26 +2917,25 @@ variable JSONL-BYTE-U
       JSONL-BYTE-ELEM JSONL-DECODE-BUF JSONL-BYTE-U @ + c!
       1 JSONL-BYTE-U +!
    repeat drop JSONL-BYTE-U @ ;
-: JSONL-STRING-VALUE ( JSON:reader -- JSON:reader n )
+: JSONL-STRING-VALUE ( JSON:reader -- JSON:reader str )
    JSON:READ-TOKEN dup JSON:T-STR = if
-      drop JSONL-DECODE-BUF 1048576 JSON:READ-STR exit
+      drop JSONL-DECODED JSON:READ-STR exit
    then
-   JSON:T-ARR = if JSONL-BYTE-ARRAY exit then
+   JSON:T-ARR = if JSONL-BYTE-ARRAY JSONL-DECODE-BUF swap >str exit then
    E-JSON-READ-MALFORMED throw ;
-\ The decoded string under the key, in JSONL-DECODE-BUF, and true; or an
+\ The decoded string under the key and true; or an
 \ empty span and false when the key is absent or null. The reader stays open.
-: JSONL-STRING? ( ptr u8 n -- JSON:reader ptr u8 n bool )
+: JSONL-STRING? ( str -- JSON:reader str bool )
    JSONL-FIND if
       JSON:READ-TOKEN JSON:T-NULL = if s" " false exit then
-      JSONL-STRING-VALUE {: size:n :}
-      JSONL-DECODE-BUF size true exit
+      JSONL-STRING-VALUE true exit
    then s" " false ;
-: JSONL-STRING-FIELD ( ptr u8 n n -- bool )
+: JSONL-STRING-FIELD ( str n -- bool )
    {: field:n :}
    JSONL-STRING? {: present:bool :}
-   present if IMPORT-IDX @ field FIELD! else 2drop then
+   present if IMPORT-IDX @ field FIELD! else drop then
    JSON:READ-CLOSE present ;
-: JSONL-REQUIRED-STRING ( ptr u8 n n -- )
+: JSONL-REQUIRED-STRING ( str n -- )
    JSONL-STRING-FIELD 0= if E-JSON-READ-MALFORMED throw then ;
 : JSONL-PRIORITY ( -- )
    s" priority" JSONL-FIND 0= if JSONL-MALFORMED then
@@ -2841,7 +2945,7 @@ variable JSONL-BYTE-U
    then
    kind JSON:T-STR = kind JSON:T-FLOAT = or 0= if JSONL-MALFORMED then
    kind JSON:T-STR = if
-      JSONL-DECODE-BUF 1048576 JSON:READ-STR {: size:n :} JSONL-DECODE-BUF size
+      JSONL-DECODED JSON:READ-STR
    else JSON:READ-SPAN$ then
    DECIMAL:EXACT MATCH option
       none OF JSONL-MALFORMED ENDOF
@@ -2850,29 +2954,29 @@ variable JSONL-BYTE-U
    JSON:READ-CLOSE ;
 : JSONL-STATUS ( -- )
    s" status" F-REASON JSONL-REQUIRED-STRING
-   IMPORT-IDX @ F-REASON FIELD$ 2dup s" in_progress" STR= if 2drop 1 else
-      2dup PARSE-STATUS dup -1 = if drop 0 then
-      -rot 2drop
+   IMPORT-IDX @ F-REASON FIELD$ dup s" in_progress" STR:= if drop 1 else
+      dup PARSE-STATUS dup -1 = if drop 0 then
+      nip
    then IMPORT-IDX @ F-STATUS REC-CELL !
    IMPORT-IDX @ F-REASON FIELD-EMPTY ;
-: IMPORT-DEP-ADD ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   a u VALID-ID? 0= if
+: IMPORT-DEP-ADD ( str -- )
+   {: a:str :}
+   a VALID-ID? 0= if
       \ One empty entry preserves the post-create warning for this dependency.
       IMPORT-DEP-U @ 1+ IMPORT-DEP-BUF-RESERVE
       10 IMPORT-DEP-U @ IMPORT-DEP-BUF c!
       1 IMPORT-DEP-U +! exit
    then
-   IMPORT-DEP-U @ u + 1+ IMPORT-DEP-BUF-RESERVE
-   a IMPORT-DEP-U @ IMPORT-DEP-BUF u BYTE-COPY
-   10 IMPORT-DEP-U @ u + IMPORT-DEP-BUF c!
-   IMPORT-DEP-U @ u 1+ + IMPORT-DEP-U ! ;
-: DEP-ID! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   a DEP-ID-ROW u BYTE-COPY u DEP-ID-U ! ;
-: DEP-TYPE! ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   a DEP-TYPE-ROW u BYTE-COPY u DEP-TYPE-U ! ;
+   IMPORT-DEP-U @ a STR:len + 1+ IMPORT-DEP-BUF-RESERVE
+   a STR:data IMPORT-DEP-U @ IMPORT-DEP-BUF a STR:len BYTE-COPY
+   10 IMPORT-DEP-U @ a STR:len + IMPORT-DEP-BUF c!
+   IMPORT-DEP-U @ a STR:len 1+ + IMPORT-DEP-U ! ;
+: DEP-ID! ( str -- )
+   {: a:str :}
+   a STR:data DEP-ID-ROW a STR:len BYTE-COPY a STR:len DEP-ID-U ! ;
+: DEP-TYPE! ( str -- )
+   {: a:str :}
+   a STR:data DEP-TYPE-ROW a STR:len BYTE-COPY a STR:len DEP-TYPE-U ! ;
 : JSONL-DEP-OBJECT ( JSON:reader -- JSON:reader )
    -1 DEP-ID-U ! -1 DEP-TYPE-U !
    0 JSONL-DEP-SEEN !
@@ -2890,25 +2994,23 @@ variable JSONL-BYTE-U
       then
       JSON:READ-NEXT {: token:n :}
       id-key if
-         JSONL-STRING-VALUE {: size:n :}
-         JSONL-DECODE-BUF size DEP-ID!
+         JSONL-STRING-VALUE DEP-ID!
       else type-key if
          token JSON:T-NULL = if -1 DEP-TYPE-U ! else
-            JSONL-STRING-VALUE {: size:n :}
-            JSONL-DECODE-BUF size DEP-TYPE!
+            JSONL-STRING-VALUE DEP-TYPE!
          then
       else JSON:READ-SKIP-VALUE then then
    repeat drop
    DEP-ID-U @ -1 = if E-JSON-READ-MALFORMED throw then
    DEP-TYPE-U @ -1 = if s" blocks" DEP-TYPE! then
-   DEP-TYPE-ROW DEP-TYPE-U @ s" parent-child" STR= if
+   DEP-TYPE-ROW DEP-TYPE-U @ >str s" parent-child" STR:= if
       IMPORT-IDX @ F-PARENT-PRESENT REC-CELL @ 0= if
-         DEP-ID-ROW DEP-ID-U @ IMPORT-IDX @ F-PARENT FIELD!
+         DEP-ID-ROW DEP-ID-U @ >str IMPORT-IDX @ F-PARENT FIELD!
          1 IMPORT-IDX @ F-PARENT-PRESENT REC-CELL !
       then
    else
-      DEP-TYPE-ROW DEP-TYPE-U @ s" blocks" STR= if
-         DEP-ID-ROW DEP-ID-U @ IMPORT-DEP-ADD
+      DEP-TYPE-ROW DEP-TYPE-U @ >str s" blocks" STR:= if
+         DEP-ID-ROW DEP-ID-U @ >str IMPORT-DEP-ADD
       then
    then ;
 : JSONL-DEPENDENCIES ( -- )
@@ -2924,7 +3026,7 @@ variable JSONL-BYTE-U
    JSONL-VALIDATE
    s" " NEW-RECORD IMPORT-IDX !
    0 IMPORT-DEP-U !
-   s" id" JSONL-STRING? 0= if 2drop JSON:READ-CLOSE E-JSON-READ-MALFORMED throw then
+   s" id" JSONL-STRING? 0= if drop JSON:READ-CLOSE E-JSON-READ-MALFORMED throw then
    IMPORT-IDX @ ID! JSON:READ-CLOSE
    s" title" F-TITLE JSONL-REQUIRED-STRING
    s" description" F-DESC JSONL-STRING-FIELD drop
@@ -2945,7 +3047,7 @@ variable JSONL-BYTE-U
    JSONL-DEPENDENCIES
    \ The requested blockers wait in the blocks field until the row is placed.
    IMPORT-DEP-U @ 0 > if
-      0 IMPORT-DEP-BUF IMPORT-DEP-U @ IMPORT-IDX @ F-BLOCKS FIELD!
+      0 IMPORT-DEP-BUF IMPORT-DEP-U @ >str IMPORT-IDX @ F-BLOCKS FIELD!
    then ;
 
 \ A row whose parent is neither a task nor a placed row waits aside, holding
@@ -2961,12 +3063,12 @@ DYNAMIC-BUFFER PENDING n
 variable PENDING-N
 variable PENDING-SLOTS
 variable PENDING-FIRST
-: PENDING-CELL ( n n -- ptr n )
+: PENDING-CELL ( n n -- ^n )
    {: at:n field:n :}
    at REC-CELLS * field + PENDING ;
-: PENDING$ ( n n -- ptr u8 n )
+: PENDING$ ( n n -- str )
    {: at:n field:n :}
-   at field 2 * PENDING-CELL @ ARENA at field 2 * 1+ PENDING-CELL @ ;
+   at field 2 * PENDING-CELL @ ARENA at field 2 * 1+ PENDING-CELL @ >str ;
 DYNAMIC-BUFFER WAIT n
 0 constant W-NODE
 1 constant W-PARENT
@@ -2974,7 +3076,7 @@ DYNAMIC-BUFFER WAIT n
 3 constant W-HELD
 4 constant W-HELD-TAIL
 5 constant WAIT-CELLS
-: WAIT-CELL ( n n -- ptr n )
+: WAIT-CELL ( n n -- ^n )
    {: at:n field:n :}
    at WAIT-CELLS * field + WAIT ;
 \ The waiting slot the row at IMPORT-IDX came from, -1 for a row read straight
@@ -3001,15 +3103,15 @@ DYNAMIC-BUFFER NODE n
 4 constant N-KEY
 5 constant N-KEY-U
 6 constant NODE-CELLS
-: NODE-CELL ( n n -- ptr n )
+: NODE-CELL ( n n -- ^n )
    {: node:n field:n :}
    node NODE-CELLS * field + NODE ;
 DYNAMIC-BUFFER NODE-HEADS n
 variable NODE-N
 variable NODE-BUCKETS
-: NODE-KEY$ ( n -- ptr u8 n )
+: NODE-KEY$ ( n -- str )
    {: node:n :}
-   node N-KEY NODE-CELL @ ARENA node N-KEY-U NODE-CELL @ ;
+   node N-KEY NODE-CELL @ ARENA node N-KEY-U NODE-CELL @ >str ;
 : NODE-CHAIN ( n -- )
    {: node:n :}
    node NODE-KEY$ STR-HASH NODE-BUCKETS @ BUCKET {: b:n :}
@@ -3023,12 +3125,12 @@ variable NODE-BUCKETS
    count 0 ?do -1 i NODE-HEADS ! loop
    NODE-N @ 0 ?do i NODE-CHAIN loop ;
 \ The node with the id, or -1.
-: NODE-FIND ( ptr u8 n -- n )
-   {: key:ptr ku:n :}
+: NODE-FIND ( str -- n )
+   {: key:str :}
    NODE-BUCKETS @ 0= if -1 exit then
-   key ku STR-HASH NODE-BUCKETS @ BUCKET NODE-HEADS @
+   key STR-HASH NODE-BUCKETS @ BUCKET NODE-HEADS @
    begin dup -1 <> while
-      dup NODE-KEY$ key ku STR= if exit then
+      dup NODE-KEY$ key STR:= if exit then
       N-NEXT NODE-CELL @
    repeat ;
 \ The node of the waiting slot's F-ID or F-PARENT, made when it is new.
@@ -3104,10 +3206,10 @@ variable ROOTS-N
       node N-HEAD NODE-CELL @ node ROOT-PUSH
    then ;
 \ The waiting row with the id, or -1.
-: PENDING-FIND ( ptr u8 n -- n )
+: PENDING-FIND ( str -- n )
    NODE-FIND dup -1 <> if N-ROW NODE-CELL @ then ;
 \ The first waiting row whose parent has the id, or -1.
-: PENDING-CHILD ( ptr u8 n -- n )
+: PENDING-CHILD ( str -- n )
    NODE-FIND dup -1 <> if N-HEAD NODE-CELL @ then ;
 \ Set the row at IMPORT-IDX, the last record, aside in a new slot, at the tail
 \ of its parent's FIFO. A row that names itself as its parent waits on its own
@@ -3168,13 +3270,13 @@ DYNAMIC-BUFFER HELD n
 1 constant H-KEY-U
 2 constant H-NEXT
 3 constant HELD-CELLS
-: HELD-CELL ( n n -- ptr n )
+: HELD-CELL ( n n -- ^n )
    {: edge:n field:n :}
    edge HELD-CELLS * field + HELD ;
 variable HELD-N
-: HELD-BLOCKER$ ( n -- ptr u8 n )
+: HELD-BLOCKER$ ( n -- str )
    {: edge:n :}
-   edge H-KEY HELD-CELL @ ARENA edge H-KEY-U HELD-CELL @ ;
+   edge H-KEY HELD-CELL @ ARENA edge H-KEY-U HELD-CELL @ >str ;
 \ Hold an edge from the row at the source index to the waiting row at the slot,
 \ at the tail of the slot's edges. Every hold runs after its source row's
 \ SAVE-RECORD, so that row stays placed and no line's arena rewind reaches its
@@ -3212,7 +3314,7 @@ DYNAMIC-BUFFER BLOCKED n
 2 constant BD-KEY-U
 3 constant BD-EDGES
 4 constant BLOCKED-CELLS
-: BLOCKED-CELL ( n n -- ptr n )
+: BLOCKED-CELL ( n n -- ^n )
    {: node:n field:n :}
    node BLOCKED-CELLS * field + BLOCKED ;
 DYNAMIC-BUFFER BLOCKED-HEADS n
@@ -3225,15 +3327,15 @@ DYNAMIC-BUFFER EDGE n
 3 constant E-OUT
 4 constant E-LINK
 5 constant EDGE-CELLS
-: EDGE-CELL ( n n -- ptr n )
+: EDGE-CELL ( n n -- ^n )
    {: edge:n field:n :}
    edge EDGE-CELLS * field + EDGE ;
 variable EDGE-N
 DYNAMIC-BUFFER EDGE-HEADS n
 variable EDGE-BUCKETS
-: BLOCKED-KEY$ ( n -- ptr u8 n )
+: BLOCKED-KEY$ ( n -- str )
    {: node:n :}
-   node BD-KEY BLOCKED-CELL @ ARENA node BD-KEY-U BLOCKED-CELL @ ;
+   node BD-KEY BLOCKED-CELL @ ARENA node BD-KEY-U BLOCKED-CELL @ >str ;
 : BLOCKED-CHAIN ( n -- )
    {: node:n :}
    node BLOCKED-KEY$ STR-HASH BLOCKED-BUCKETS @ BUCKET {: b:n :}
@@ -3247,18 +3349,18 @@ variable EDGE-BUCKETS
    count 0 ?do -1 i BLOCKED-HEADS ! loop
    BLOCKED-N @ 0 ?do i BLOCKED-CHAIN loop ;
 \ The node with the id, or -1.
-: BLOCKED-FIND ( ptr u8 n -- n )
-   {: key:ptr ku:n :}
+: BLOCKED-FIND ( str -- n )
+   {: key:str :}
    BLOCKED-BUCKETS @ 0= if -1 exit then
-   key ku STR-HASH BLOCKED-BUCKETS @ BUCKET BLOCKED-HEADS @
+   key STR-HASH BLOCKED-BUCKETS @ BUCKET BLOCKED-HEADS @
    begin dup -1 <> while
-      dup BLOCKED-KEY$ key ku STR= if exit then
+      dup BLOCKED-KEY$ key STR:= if exit then
       BD-NEXT BLOCKED-CELL @
    repeat ;
 \ The node of the id at the arena offset and length, made when it is new.
 : BLOCKED-FOR ( n n -- n )
    {: off:n u:n :}
-   off ARENA u BLOCKED-FIND dup -1 <> if exit then drop
+   off ARENA u >str BLOCKED-FIND dup -1 <> if exit then drop
    BLOCKED-N @ {: node:n :}
    node 1+ BLOCKED-CELLS * BLOCKED-RESERVE
    off node BD-KEY BLOCKED-CELL !
@@ -3315,12 +3417,12 @@ variable EDGE-BUCKETS
 : BLOCKED-BUILD ( -- )
    0 BLOCKED-N ! 0 BLOCKED-BUCKETS ! 0 EDGE-N ! 0 EDGE-BUCKETS !
    ISSUE-N @ 0 ?do
-      i F-BLOCKS FIELD$ {: blocks:ptr bu:n :}
+      i F-BLOCKS FIELD$ {: blocks:str :}
       i F-BLOCKS 2 * REC-CELL @ {: base:n :}
-      0 begin dup bu < while
+      0 begin dup blocks STR:len < while
          {: at:n :}
-         blocks bu at NEXT-LINE drop rot drop {: sz:n next:n :}
-         base at + sz BLOCKED-FOR i EDGE-ADD
+         blocks at NEXT-LINE drop {: row:str next:n :}
+         base at + row STR:len BLOCKED-FOR i EDGE-ADD
          next
       repeat drop
    loop ;
@@ -3390,7 +3492,7 @@ variable CYCLE-BTAIL
    idx F-ID FIELD$
    \ Only the record FIND-EXACT resolves the id to has edges in: filesystem
    \ duplicates are real.
-   2dup FIND-EXACT idx <> if 2drop false exit then
+   dup FIND-EXACT idx <> if drop false exit then
    BLOCKED-FIND dup -1 = if drop false exit then
    BD-EDGES BLOCKED-CELL @
    begin dup -1 <> while
@@ -3413,11 +3515,11 @@ variable CYCLE-BTAIL
 \ entry: FIND-EXACT matched them exactly, and BLOCKED-BUILD indexed every
 \ loaded entry, so EDGE-FIND is the byte-equal duplicate scan of the source's
 \ blocks. The edge leaves the source stale until IMPORT-SETTLE writes it.
-: IMPORT-ADD-BLOCK ( ptr u8 n n -- )
-   {: block:ptr bu:n src:n :}
-   block bu VALID-ID? 0= if 1 DEP-SKIPPED-N +! exit then
-   block bu FIND-EXACT dup -1 = if
-      drop block bu PENDING-FIND dup -1 <> if src swap HOLD exit then
+: IMPORT-ADD-BLOCK ( str n -- )
+   {: block:str src:n :}
+   block VALID-ID? 0= if 1 DEP-SKIPPED-N +! exit then
+   block FIND-EXACT dup -1 = if
+      drop block PENDING-FIND dup -1 <> if src swap HOLD exit then
       drop 1 DEP-SKIPPED-N +! exit
    then
    {: target:n :}
@@ -3431,9 +3533,9 @@ variable CYCLE-BTAIL
 : IMPORT-ADD-DEPENDENCIES ( -- )
    0 begin dup IMPORT-DEP-U @ < while
       {: at:n :}
-      0 IMPORT-DEP-BUF IMPORT-DEP-U @ at NEXT-LINE drop
-      {: block:ptr bu:n next:n :}
-      block bu IMPORT-IDX @ IMPORT-ADD-BLOCK
+      0 IMPORT-DEP-BUF IMPORT-DEP-U @ >str at NEXT-LINE drop
+      {: block:str next:n :}
+      block IMPORT-IDX @ IMPORT-ADD-BLOCK
       next
    repeat drop ;
 \ Write the edges held for the row placed at the index from IMPORT-SLOT, in the
@@ -3477,19 +3579,21 @@ DYNAMIC-BUFFER TOP-NEXT n    \ record -> next member, -1
 variable TOP-N
 variable TOP-BUCKETS
 \ .dots/X.md, .dots/X/... and .dots/archive/X/... name X.
-: TOP-NAME ( n -- ptr u8 n )
-   F-PATH FIELD$ {: path:ptr pu:n :}
-   path pu ARCHIVE-PATH? if 14 else 6 then {: start:n :}
-   start begin dup pu < while
-      dup path + c@ 47 = if path start + swap start - exit then
+: TOP-NAME ( n -- str )
+   F-PATH FIELD$ {: path:str :}
+   path ARCHIVE-PATH? if 14 else 6 then {: start:n :}
+   start begin dup path STR:len < while
+      dup path STR:data + c@ 47 = if
+         path STR:data start + swap start - >str exit
+      then
       1+
-   repeat drop path start + pu start - 3 - ;
-: TOP-KEY ( n -- ptr u8 n ) TOP-FIRST @ TOP-NAME ;
+   repeat drop path STR:data start + path STR:len start - 3 - >str ;
+: TOP-KEY ( n -- str ) TOP-FIRST @ TOP-NAME ;
 \ The group with the name, or -1.
-: TOP-FIND ( ptr u8 n -- n )
-   {: a:ptr u:n :}
-   a u STR-HASH TOP-BUCKETS @ BUCKET TOP-HEADS @
-   begin dup -1 <> while dup TOP-KEY a u STR= if exit then TOP-CHAIN @ repeat ;
+: TOP-FIND ( str -- n )
+   {: a:str :}
+   a STR-HASH TOP-BUCKETS @ BUCKET TOP-HEADS @
+   begin dup -1 <> while dup TOP-KEY a STR:= if exit then TOP-CHAIN @ repeat ;
 \ Push the group at the head of its bucket.
 : TOP-CHAIN! ( n -- )
    {: g:n :}
@@ -3529,11 +3633,11 @@ variable TOP-BUCKETS
       dup idx CHECK-DESCENDANT
       TOP-NEXT @
    repeat drop ;
-: TOP-REBASE-SUBTREE ( n ptr u8 n ptr u8 n -- )
-   {: idx:n old:ptr ou:n new:ptr nu:n :}
-   new nu ARCHIVE-PATH? {: archived:bool :}
+: TOP-REBASE-SUBTREE ( n str str -- )
+   {: idx:n old:str new:str :}
+   new ARCHIVE-PATH? {: archived:bool :}
    idx TOP-MEMBERS begin dup -1 <> while
-      dup old ou new nu archived REBASE-RECORD
+      dup old new archived REBASE-RECORD
       TOP-NEXT @
    repeat drop ;
 : TOP-ARCHIVE ( n -- )
@@ -3549,12 +3653,12 @@ variable TOP-BUCKETS
          then
       then
    loop ;
-: WARN-IMPORT-NUM ( n ptr u8 n -- )
-   {: count:n suffix:ptr su:n :}
+: WARN-IMPORT-NUM ( n str -- )
+   {: count:n suffix:str :}
    count 0= if exit then
    SB-RESET s" Warning: skipped " SB-APPEND count FMT:SB-INT
-   suffix su SB-APPEND 10 SB-APPEND-C
-   SB$ 2 -rot STDERR-WRITE drop ;
+   suffix SB-APPEND 10 SB-APPEND-C
+   SB$ 2 swap STDERR-WRITE drop ;
 : IMPORT-HAS-PARENT? ( -- bool ) IMPORT-IDX @ F-PARENT-PRESENT REC-CELL @ 0<> ;
 \ The task or placed row the row at IMPORT-IDX names as its parent, or -1.
 : IMPORT-PARENT ( -- n )
@@ -3576,10 +3680,10 @@ DYNAMIC-BUFFER SKIPPED-ENDS n
 \ The offset in SKIPPED-BYTES where the entry starts.
 : SKIPPED-START ( n -- n ) dup 0 > if 1- SKIPPED-ENDS @ else drop 0 then ;
 \ The id of the entry.
-: SKIPPED$ ( n -- ptr u8 n )
+: SKIPPED$ ( n -- str )
    {: k:n :}
    k SKIPPED-START {: start:n :}
-   start SKIPPED-BYTES k SKIPPED-ENDS @ start - ;
+   start SKIPPED-BYTES k SKIPPED-ENDS @ start - >str ;
 \ The skipped id index: chained hash buckets of entry numbers, as the record
 \ id index holds record numbers, over the entries 0..IMPORT-SKIPPED-N-1.
 \ Lookup re-reads each candidate's id through SKIPPED$. SKIP-HEADS holds the
@@ -3610,52 +3714,52 @@ variable SKIP-BUCKETS
 \ Drop the row at IMPORT-IDX, the last record, and count it skipped, with the
 \ edges held for it.
 : IMPORT-SKIP ( -- )
-   IMPORT-IDX @ F-ID FIELD$ {: id:ptr iu:n :}
+   IMPORT-IDX @ F-ID FIELD$ {: id:str :}
    IMPORT-SKIPPED-N @ {: k:n :}
    k SKIPPED-START {: start:n :}
-   start iu + 1+ SKIPPED-BYTES-RESERVE
-   id start SKIPPED-BYTES iu BYTE-COPY
+   start id STR:len + 1+ SKIPPED-BYTES-RESERVE
+   id STR:data start SKIPPED-BYTES id STR:len BYTE-COPY
    k 1+ SKIPPED-ENDS-RESERVE
-   start iu + k SKIPPED-ENDS !
+   start id STR:len + k SKIPPED-ENDS !
    k SKIP-LINK
    1 IMPORT-SKIPPED-N +!
    DROP-HELD
    POP-RECORD ;
 \ Whether a row skipped from this file had the id.
-: SKIPPED? ( ptr u8 n -- bool )
-   {: id:ptr iu:n :}
+: SKIPPED? ( str -- bool )
+   {: id:str :}
    SKIP-BUCKETS @ 0= if false exit then
-   id iu STR-HASH SKIP-BUCKETS @ BUCKET SKIP-HEADS @
+   id STR-HASH SKIP-BUCKETS @ BUCKET SKIP-HEADS @
    begin dup -1 <> while
-      dup SKIPPED$ id iu STR= if drop true exit then
+      dup SKIPPED$ id STR:= if drop true exit then
       SKIP-NEXT @
    repeat drop false ;
 \ Move the row's requested blockers out of its blocks field: each becomes an
 \ edge only when IMPORT-ADD-DEPENDENCIES accepts it.
 : IMPORT-TAKE-DEPS ( -- )
-   IMPORT-IDX @ F-BLOCKS FIELD$ {: deps:ptr du:n :}
-   du IMPORT-DEP-U !
-   du 0= if exit then
-   du IMPORT-DEP-BUF-RESERVE
-   deps 0 IMPORT-DEP-BUF du BYTE-COPY
+   IMPORT-IDX @ F-BLOCKS FIELD$ {: deps:str :}
+   deps STR:len IMPORT-DEP-U !
+   deps STR:len 0= if exit then
+   deps STR:len IMPORT-DEP-BUF-RESERVE
+   deps STR:data 0 IMPORT-DEP-BUF deps STR:len BYTE-COPY
    IMPORT-IDX @ F-BLOCKS FIELD-EMPTY ;
 \ The partition root, with its slash, of a parentless row no folder is named
 \ after: the archive for a closed row, where the archive pass would move it,
 \ since only closed rows go under a closed parent and no record lies under a
 \ folder the row lacks. init made .dots/archive; a link there is refused.
-: IMPORT-ROOT$ ( n -- ptr u8 n )
+: IMPORT-ROOT$ ( n -- str )
    {: idx:n :}
    idx F-STATUS REC-CELL @ 2 <> if s" .dots/" exit then
    ASSERT-ARCHIVE-REAL
    1 idx F-ARCHIVED REC-CELL !
    s" .dots/archive/" ;
-\ Whether any entry holds the row's file, named after it in the folder SB
+\ Whether any entry holds the row's file, named after it in the folder PB
 \ holds with its slash, which add refuses; else the row's path is set to it.
 : IMPORT-TAKEN? ( n -- bool )
    {: idx:n :}
-   idx F-ID FIELD$ SB-APPEND s" .md" SB-APPEND
-   SB$ FS:TRY-LSTAT if true exit then
-   SB$ idx F-PATH FIELD! false ;
+   idx F-ID FIELD$ PB-APPEND s" .md" PB-APPEND
+   PB$ FS:TRY-LSTAT if true exit then
+   PB$ idx F-PATH FIELD! false ;
 \ Write the row at IMPORT-IDX where add -P would: in its parent's own folder,
 \ made first, wherever the parent lives, the archive included, the row taking
 \ the parent's partition. The folder and the row's file in it are checked as
@@ -3675,30 +3779,30 @@ variable SKIP-BUCKETS
       IMPORT-PARENT {: parent:n :}
       parent -1 = if
          idx F-PARENT FIELD$ SKIPPED? if IMPORT-SKIP exit then
-         SB-RESET s" .dots/" SB-APPEND idx F-PARENT FIELD$ SB-APPEND SB$ PATH-ONE!
+         PB-RESET s" .dots/" PB-APPEND idx F-PARENT FIELD$ PB-APPEND PB$ PATH-ONE!
          PATH-ONE$ TRY-LSTAT-MODE MATCH option
             none OF PATH-ONE$ MAKE-ISSUE-DIRS false ENDOF
             some OF FS:S-IFMT and FS:S-IFDIR <> ENDOF
          ;MATCH if IMPORT-SKIP exit then
-         SB-RESET PATH-ONE$ SB-APPEND 47 SB-APPEND-C
+         PB-RESET PATH-ONE$ PB-APPEND 47 PB-APPEND-C
          idx IMPORT-TAKEN? if IMPORT-SKIP exit then
       else
          parent IMPORT-PARENT-OK? 0= if IMPORT-SKIP exit then
          parent F-ARCHIVED REC-CELL @ 0<> if ASSERT-ARCHIVE-REAL then
          parent CHECK-OWN-FOLDER
-         SB$ nip idx CHECK-FILE-FITS
-         47 SB-APPEND-C
+         PB$ STR:len idx CHECK-FILE-FITS
+         47 PB-APPEND-C
          idx IMPORT-TAKEN? if IMPORT-SKIP exit then
          parent ENSURE-OWN-FOLDER
          parent F-ARCHIVED REC-CELL @ idx F-ARCHIVED REC-CELL !
       then
       1 idx F-CHILD REC-CELL !
    else
-      SB-RESET s" .dots/" SB-APPEND idx F-ID FIELD$ SB-APPEND
-      SB$ FS:DIR? if
-         SB$ FS:SYMLINK? if IMPORT-SKIP exit then
-         47 SB-APPEND-C
-      else SB-RESET idx IMPORT-ROOT$ SB-APPEND then
+      PB-RESET s" .dots/" PB-APPEND idx F-ID FIELD$ PB-APPEND
+      PB$ FS:DIR? if
+         PB$ FS:SYMLINK? if IMPORT-SKIP exit then
+         47 PB-APPEND-C
+      else PB-RESET idx IMPORT-ROOT$ PB-APPEND then
       idx IMPORT-TAKEN? if IMPORT-SKIP exit then
    then
    IMPORT-TAKE-DEPS
@@ -3760,7 +3864,7 @@ variable SKIP-BUCKETS
       dup E-NODE EDGE-CELL @ BLOCKED-KEY$ BLOCK-ADD
       E-OUT EDGE-CELL @
    repeat drop
-   0 BLOCK-BUF BLOCK-U @ idx F-BLOCKS FIELD!
+   0 BLOCK-BUF BLOCK-U @ >str idx F-BLOCKS FIELD!
    0 idx F-STALE REC-CELL ! ;
 : WRITE-STALE ( -- )
    ISSUE-N @ 0 ?do
@@ -3789,48 +3893,48 @@ variable SKIP-BUCKETS
 \ line too long is the limit error.
 : IMPORT-READ-FAIL ( n -- )
    IMPORT-SETTLE
-   dup JSONL:E-LIMIT = s" JSONL line too long" ?FAIL
+   dup E-JSONL-LIMIT = s" JSONL line too long" ?FAIL
    throw ;
 \ A line holds at most 1048575 bytes before its LF: the 1 MiB line limit is
 \ exclusive. Only the reader's failures place the waiting rows; a failure
 \ placing a row ends the import at once.
-: IMPORT-LINES ( ptr u8 n -- )
-   [: 2dup JSONL-CURSOR -rot 1048575 BUF:N>BLEN JSONL:OPEN ;] catch
-   dup 0<> if IMPORT-READ-FAIL then drop 2drop
+: IMPORT-LINES ( str -- )
+   [: dup JSONL-OPEN ;] catch
+   dup 0<> if IMPORT-READ-FAIL then drop drop
    begin
-      false [: drop JSONL-CURSOR JSONL:NEXT ;] catch
+      false [: drop JSONL-NEXT ;] catch
       dup 0<> if IMPORT-READ-FAIL then drop
    while IMPORT-PROCESS-LINE repeat ;
 \ Imports the JSONL at a path: a failed open or read is an I/O error, not EOF.
-: IMPORT-JSONL ( ptr u8 n -- )
-   {: path:ptr pu:n :}
+: IMPORT-JSONL ( str -- )
+   {: path:str :}
    true LOAD-ISSUES BLOCKED-BUILD TOP-REBUILD
    0 IMPORTED-N ! 0 IMPORT-SKIPPED-N ! 0 DEP-SKIPPED-N ! 0 HELD-N !
    0 PENDING-SLOTS ! 0 PENDING-N ! 0 PENDING-FIRST ! 0 NODE-N ! 0 NODE-BUCKETS !
    0 ROOTS-N ! 0 SKIP-BUCKETS !
-   path pu IMPORT-LINES
+   path IMPORT-LINES
    IMPORT-SETTLE
    IMPORT-ARCHIVE-CLOSED
    IMPORTED-N @ 0 > if
       s" Imported " DOT-IO:PRINT IMPORTED-N @ DOT-IO:INT
-      s"  issues from " DOT-IO:PRINT path pu DOT-IO:PRINTLN
+      s"  issues from " DOT-IO:PRINT path DOT-IO:PRINTLN
    then
    IMPORT-SKIPPED-N @ s"  issues due to errors" WARN-IMPORT-NUM
    DEP-SKIPPED-N @ s"  dependencies due to errors" WARN-IMPORT-NUM ;
 \ An import path must name a regular file: an absent one is not found, and any
 \ other failure to reach it is an I/O error.
-: CHECK-JSONL-PATH ( ptr u8 n -- )
-   {: path:ptr pu:n :}
-   path pu FS:FILE? if exit then
-   path pu FS:>PATHZ 0 ACCESS-CALL 0= s" Not a file: " path pu ?ISSUE-ERROR
-   FFI:ERRNO FS-NO-ENTRY = s" File not found: " path pu ?ISSUE-ERROR
+: CHECK-JSONL-PATH ( str -- )
+   {: path:str :}
+   path FS:FILE? if exit then
+   path FS:>PATHZ 0 ACCESS-CALL 0= s" Not a file: " path ?ISSUE-ERROR
+   FFI:ERRNO FS-NO-ENTRY = s" File not found: " path ?ISSUE-ERROR
    s" I/O error" FAIL ;
 \ Run the word on the path each `--from-jsonl` names.
-: EACH-JSONL ( [ ptr u8 n -- ] -- )
+: EACH-JSONL ( [ str -- ] -- )
    {: q :}
    1 ARG-I !
    begin ARG-I @ script-argc < while
-      ARG-I @ script-argv$ s" --from-jsonl" STR= NEXT-ARG? and if
+      ARG-I @ script-argv$ s" --from-jsonl" STR:= NEXT-ARG? and if
          TAKE-ARG q execute
       then
       1 ARG-I +!
@@ -3863,23 +3967,23 @@ variable SKIP-BUCKETS
 124 constant ALIAS-SEP
 \ Command names grouped by dispatch code: GROUP-SEP ends a group and
 \ ALIAS-SEP separates the aliases within one.
-: COMMAND-TABLE ( -- ptr u8 n )
+: COMMAND-TABLE ( -- str )
    s" tree ls|list ready show find help|-h|--help --version|-v add|create on|it off|done|close update init purge rm|delete fix slugify" ;
 \ Whether arg is one of the aliases in group.
-: ALIAS? ( ptr u8 n ptr u8 n -- bool )
-   {: arg:ptr au:n grp:ptr gu:n :}
-   grp gu ALIAS-SEP 0 begin SPLIT-NEXT while {: name:ptr nu:n next:n :}
-      arg au name nu ARG= if true exit then
-      grp gu ALIAS-SEP next
-   repeat drop 2drop false ;
+: ALIAS? ( str str -- bool )
+   {: arg:str grp:str :}
+   grp ALIAS-SEP 0 begin STR:SPLIT-NEXT while {: name:str next:n :}
+      arg name ARG= if true exit then
+      grp ALIAS-SEP next
+   repeat drop drop false ;
 \ Dispatch code of the command arg names; an unknown name gets the group
 \ count, which no dispatch arm matches.
-: COMMAND-CODE ( ptr u8 n -- n )
-   {: arg:ptr au:n :}
-   0 COMMAND-TABLE GROUP-SEP 0 begin SPLIT-NEXT while {: grp:ptr gu:n next:n :}
-      arg au grp gu ALIAS? if exit then
+: COMMAND-CODE ( str -- n )
+   {: arg:str :}
+   0 COMMAND-TABLE GROUP-SEP 0 begin STR:SPLIT-NEXT while {: grp:str next:n :}
+      arg grp ALIAS? if exit then
       1+ COMMAND-TABLE GROUP-SEP next
-   repeat drop 2drop ;
+   repeat drop drop ;
 \ Run a command once MAIN holds any lock it needs; an unknown name quick-adds.
 : RUN-COMMAND ( n -- )
    case
@@ -3894,7 +3998,7 @@ variable SKIP-BUCKETS
       CMD-FIND of
          script-argc 2 < if FIND-USAGE exit then
          FIND-HELP? if FIND-USAGE exit then
-         1 script-argv$ QUERY-U ! QUERY-A !
+         1 script-argv$ str> QUERY-U ! QUERY-A !
          true LOAD-ISSUES PRINT-FIND
       endof
       CMD-ADD of ADD-COMMAND endof

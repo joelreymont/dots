@@ -1,6 +1,8 @@
 \ case-io.f - output and concurrency: what dot does when its stdout is closed,
 \ has no reader, is read-only, is read in small pieces or is closed mid-output,
 \ and what concurrent writers leave in the store.
+require src/lib/byte-buffer.f
+require src/lib/fmt.f
 require dot.f
 using DOT-T
 package DOT-IO-CASES
@@ -11,14 +13,14 @@ create WANT BUF:HDR-BYTES allot         \ an expectation too long for a literal
 WANT 256 BUF:N>BLEN BUF:INIT
 create LETTER 1 allot
 
-: W+ ( ptr u8 n -- ) BUF:N>BLEN WANT BUF:APPEND-SPAN ;
-: W$ ( -- ptr u8 n ) WANT BUF:SPAN$ BUF:BLEN>N ;
+: W+ ( str -- ) str> BUF:N>BLEN WANT BUF:APPEND-SPAN ;
+: W$ ( -- str ) WANT BUF:SPAN$ BUF:BLEN>N >str ;
 : W-INT ( n -- ) SB-RESET FMT:SB-INT SB$ W+ ;
 
 : XS ( n -- )
    0 ?do [char] x WANT BUF:APPEND-BYTE loop ;
 
-: WRITE-FAILED ( -- ptr u8 n )
+: WRITE-FAILED ( -- str )
    s\" I/O error\n" ;
 
 \ Seed `a` with a title of n x's, as one line.
@@ -27,7 +29,7 @@ create LETTER 1 allot
    s" a.md" W$ s" open" 2 PUT-ISSUE ;
 
 \ The tree PUT-LONG seeded.
-: LONG-TREE ( n -- ptr u8 n ) {: n:n :}
+: LONG-TREE ( n -- str ) {: n:n :}
    WANT BUF:CLEAR
    s\" d .dots\nf .dots/a.md\n  ---\n  title: " W+ n XS
    s\" \n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\nd .dots/archive\n" W+
@@ -191,8 +193,8 @@ s" alternating-updates" ' ALTERNATING-UPDATES DOT-CASE
    WRITERS 0 ?do
       i REAPED
       i [char] A + LETTER c!
-      LETTER 1 SAVE-ID
-      WANT BUF:CLEAR s" <" W+ LETTER 1 W+ s\" >\n" W+
+      LETTER 1 >str SAVE-ID
+      WANT BUF:CLEAR s" <" W+ LETTER 1 >str W+ s\" >\n" W+
       W$ OUT=
    loop
    -1 CHILD

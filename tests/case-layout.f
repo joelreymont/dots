@@ -7,11 +7,11 @@ package DOT-LAYOUT
 
 \ P > C > G > L, each owner in its own folder: `p/p.md`, `p/c/c.md`,
 \ `p/c/g/g.md` and the leaf `p/c/g/l.md`; P is open, C, G and L as given.
-: FAMILY ( ptr u8 n ptr u8 n ptr u8 n -- ) {: c:ptr cu:n g:ptr gu:n l:ptr lu:n :}
+: FAMILY ( str str str -- ) {: c:str g:str l:str :}
    s" p/p.md" s" P" s" open" 2 PUT-ISSUE
-   s" p/c/c.md" s" C" c cu 2 PUT-ISSUE
-   s" p/c/g/g.md" s" G" g gu 2 PUT-ISSUE
-   s" p/c/g/l.md" s" L" l lu 2 PUT-ISSUE ;
+   s" p/c/c.md" s" C" c 2 PUT-ISSUE
+   s" p/c/g/g.md" s" G" g 2 PUT-ISSUE
+   s" p/c/g/l.md" s" L" l 2 PUT-ISSUE ;
 
 \ The family closed, its whole folder in the archive.
 : ARCHIVED-FAMILY ( -- )

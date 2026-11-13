@@ -30,38 +30,38 @@ GEN-TREE 4096 BUF:N>BLEN BUF:INIT
 
 \ ---- generated stores -------------------------------------------------------
 
-: GEN+ ( ptr u8 n ptr a -- ) {: a:ptr u:n b:ptr :}
-   a u BUF:N>BLEN b BUF:APPEND-SPAN ;
+: GEN+ ( str ^a -- ) {: a:str b:^ :}
+   a str> BUF:N>BLEN b BUF:APPEND-SPAN ;
 
-: GEN$ ( ptr a -- ptr u8 n )
-   BUF:SPAN$ BUF:BLEN>N ;
+: GEN$ ( ^a -- str )
+   BUF:SPAN$ BUF:BLEN>N >str ;
 
-: GEN-BYTES ( n n ptr a -- ) {: c:n k:n b:ptr :}
+: GEN-BYTES ( n n ^a -- ) {: c:n k:n b:^ :}
    k 0 ?do c b BUF:APPEND-BYTE loop ;
 
-: GEN-NUMBER ( n ptr a -- ) {: k:n b:ptr :}
+: GEN-NUMBER ( n ^a -- ) {: k:n b:^ :}
    SB-RESET k FMT:SB-INT SB$ b GEN+ ;
 
 \ The low w decimal digits of v, zero-padded.
-: GEN-DIGITS ( n n ptr a -- ) {: v:n w:n b:ptr :}
+: GEN-DIGITS ( n n ^a -- ) {: v:n w:n b:^ :}
    v w 0 ?do 10 /mod swap [char] 0 + DIG-BUF w i - 1- + c! loop drop
-   DIG-BUF w b GEN+ ;
+   DIG-BUF w >str b GEN+ ;
 
 \ `2026-01-01T00:MM:SSZ`, k seconds into the year.
-: GEN-STAMP ( n ptr a -- ) {: k:n b:ptr :}
+: GEN-STAMP ( n ^a -- ) {: k:n b:^ :}
    s" 2026-01-01T00:" b GEN+
    k 60 / 2 b GEN-DIGITS  s" :" b GEN+  k 60 mod 2 b GEN-DIGITS
    s" Z" b GEN+ ;
 
-: TREE-FROM ( ptr u8 n -- )
+: TREE-FROM ( str -- )
    GEN-TREE BUF:CLEAR GEN-TREE GEN+ ;
 
 \ The entry TREE$ gives `.dots/<path>` holding the bytes.
-: TREE-FILE ( ptr u8 n ptr u8 n -- ) {: path:ptr pathu:n a:ptr u:n :}
-   s" f .dots/" GEN-TREE GEN+  path pathu GEN-TREE GEN+  10 GEN-TREE BUF:APPEND-BYTE
-   true u 0 ?do
+: TREE-FILE ( str str -- ) {: path:str a:str :}
+   s" f .dots/" GEN-TREE GEN+  path GEN-TREE GEN+  10 GEN-TREE BUF:APPEND-BYTE
+   true a STR:len 0 ?do
       if s"   " GEN-TREE GEN+ then
-      a i + c@ dup GEN-TREE BUF:APPEND-BYTE 10 =
+      a STR:data i + c@ dup GEN-TREE BUF:APPEND-BYTE 10 =
    loop
    0= if s\" \n\\\n" GEN-TREE GEN+ then
    s\" .\n" GEN-TREE GEN+ ;
@@ -84,10 +84,10 @@ GEN-TREE 4096 BUF:N>BLEN BUF:INIT
    GEN-NAME GEN$ GEN-FILE GEN$ PUT
    GEN-NAME GEN$ GEN-FILE GEN$ TREE-FILE ;
 
-: ITEM-ID ( -- ptr u8 n ) GEN-NAME GEN$ 3 - ;
+: ITEM-ID ( -- str ) GEN-NAME GEN$ str> 3 - >str ;
 
 \ A file at the path one byte over the limit, in GEN-FILE.
-: BIG ( ptr u8 n -- )
+: BIG ( str -- )
    GEN-FILE BUF:CLEAR  [char] x ISSUE-LIMIT 1+ GEN-FILE GEN-BYTES
    GEN-FILE GEN$ PUT ;
 
@@ -97,13 +97,13 @@ GEN-TREE 4096 BUF:N>BLEN BUF:INIT
    s" z.md" BIG ;
 
 \ BIG-STORE's tree.
-: BIG-STORE-TREE ( -- ptr u8 n )
+: BIG-STORE-TREE ( -- str )
    s\" d .dots\nf .dots/a.md\n  ---\n  title: A\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\nd .dots/archive\n" TREE-FROM
    s" z.md" GEN-FILE GEN$ TREE-FILE
    GEN-TREE GEN$ ;
 
 \ A command that reads z.md refuses it by its path and changes nothing.
-: TOO-LARGE ( ptr u8 n -- )
+: TOO-LARGE ( str -- )
    BIG-STORE
    RUN
    1 RC=
@@ -118,7 +118,7 @@ GEN-TREE 4096 BUF:N>BLEN BUF:INIT
    [char] y NAME-MAX GEN-NAME GEN-BYTES  s" /deep.md" GEN-NAME GEN+ ;
 
 \ Append `<255 b>/<255 c>/<236 d>`, the deep path's folders below the top.
-: GEN-BCD+ ( ptr a -- ) {: b:ptr :}
+: GEN-BCD+ ( ^a -- ) {: b:^ :}
    [char] b NAME-MAX b GEN-BYTES  s" /" b GEN+  [char] c NAME-MAX b GEN-BYTES
    s" /" b GEN+  [char] d D-NAME b GEN-BYTES ;
 
@@ -189,7 +189,7 @@ created-at: 2026-01-03T00:00:00Z
 " PUT ;
 
 \ `\x20` spells a trailing space, which source text cannot keep.
-: LISTING-TREE ( -- ptr u8 n )
+: LISTING-TREE ( -- str )
    s\" d .dots
 f .dots/alpha.md
   ---
@@ -290,7 +290,7 @@ f .dots/project/project.md
    s" archive/zulu.md" s" Zulu" s" closed" 2 PUT-ISSUE
    s" archive/kilo.md" s" Kilo" s" closed" 2 PUT-ISSUE ;
 
-: TIES-TREE ( -- ptr u8 n )
+: TIES-TREE ( -- str )
    s" d .dots
 f .dots/alpha.md
   ---
@@ -656,7 +656,7 @@ unknown: ignored
 second line\x20\x20
 " PUT ;
 
-: QUOTED-TREE ( -- ptr u8 n )
+: QUOTED-TREE ( -- str )
    s\" d .dots
 d .dots/archive
 f .dots/quote.md
@@ -994,7 +994,7 @@ s" show-fifo" ' SHOW-FIFO DOT-CASE
    s" project/project.md" s" Visible project" s" open" 2 PUT-ISSUE
    s" project/archive/hidden.md" s" Hidden project" s" open" 2 PUT-ISSUE ;
 
-: NESTED-ARCHIVE-TREE ( -- ptr u8 n )
+: NESTED-ARCHIVE-TREE ( -- str )
    s" d .dots
 d .dots/archive
 d .dots/project
@@ -1267,7 +1267,7 @@ s" too-large-long-path" ' TOO-LARGE-LONG-PATH DOT-CASE
 : AT-LIMIT ( -- )
    GEN-FILE BUF:CLEAR
    s\" ---\ntitle: Big\nstatus: open\npriority: 2\ncreated-at: 2026-01-01T00:00:00Z\n---\n\n" GEN-FILE GEN+
-   [char] x ISSUE-LIMIT GEN-FILE GEN$ nip - 1- GEN-FILE GEN-BYTES
+   [char] x ISSUE-LIMIT GEN-FILE GEN$ STR:len - 1- GEN-FILE GEN-BYTES
    10 GEN-FILE BUF:APPEND-BYTE
    s" big.md" GEN-FILE GEN$ PUT
    s" ls" RUN
@@ -1330,7 +1330,7 @@ s" large-json" ' LARGE-JSON DOT-CASE
    s" " ERR=
    s\" d .dots\nd .dots/archive\nd .dots/" TREE-FROM
    [char] x NAME-MAX GEN-TREE GEN-BYTES  s\" \nd .dots/" GEN-TREE GEN+
-   GEN-NAME GEN$ 8 - GEN-TREE GEN+  10 GEN-TREE BUF:APPEND-BYTE
+   GEN-NAME GEN$ str> 8 - >str GEN-TREE GEN+  10 GEN-TREE BUF:APPEND-BYTE
    GEN-NAME GEN$ s\" ---\ntitle: Deep\nstatus: open\npriority: 2\ncreated-at: 2026-01-01T00:00:00Z\n---\n" TREE-FILE
    GEN-TREE GEN$ TREE=
 ;

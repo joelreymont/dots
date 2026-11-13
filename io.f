@@ -12,18 +12,19 @@ variable OUTPUT-READY
    [: 1 >FD FD:FD-NOSIGPIPE! ;] catch 0<> if WRITE-FAIL then
    1 OUTPUT-READY ! ;
 public
-: PRINT ( ptr u8 n -- )
-   {: a:ptr u:n :}
-   u 0= if exit then
+: PRINT ( str -- )
+   {: a:str :}
+   a STR:len 0= if exit then
    INIT-OUTPUT
-   0 begin dup u < while
+   0 begin dup a STR:len < while
       {: at:n :}
-      1 a at + u at - write {: written:n :}
+      1 a STR:data at + a STR:len at - >str write
+      {: written:n :}
       written 0 <= if WRITE-FAIL then
       at written +
    repeat drop ;
-: PRINT-BYTE ( n -- ) CHAR-BUF c! CHAR-BUF 1 PRINT ;
+: PRINT-BYTE ( n -- ) CHAR-BUF c! CHAR-BUF 1 >str PRINT ;
 : NL ( -- ) 10 PRINT-BYTE ;
-: PRINTLN ( ptr u8 n -- ) PRINT NL ;
+: PRINTLN ( str -- ) PRINT NL ;
 : INT ( n -- ) SB-RESET FMT:SB-INT SB$ PRINT ;
 ;package
