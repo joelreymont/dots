@@ -15,6 +15,7 @@ require src/lib/string-option.f
 require src/lib/decimal.f
 require src/lib/utf8-scalar.f
 require src/lib/fmt.f
+require src/lib/adt/result.f
 require abbrev.f
 require io.f
 require lock.f
