@@ -3,13 +3,13 @@
  * through DYLD_INSERT_LIBRARIES on macOS or LD_PRELOAD on Linux.
  *
  * DOTS_PROBE_RENAME=<dst> DOTS_PROBE_MOVED=<path>: a no-replace rename
- * (renamex_np on macOS, renameat2 on Linux) whose destination ends with <dst>
+ * (renameatx_np on macOS, renameat2 on Linux) whose destination ends with <dst>
  * fails with EACCES once <path> no longer exists. Until dot has moved <path>
  * away the rename goes through, so the failure only ever strikes mid-commit.
  *
- * DOTS_PROBE_RANDOM=<hex>: arc4random_buf fills its buffer with the bytes the
+ * DOTS_PROBE_RANDOM=<hex>: getentropy fills its buffer with the bytes the
  * hex digits spell, repeated, so add's random suffix is known. Hex that is
- * empty, odd in length or holds a non-hex digit aborts. Unset, arc4random_buf
+ * empty, odd in length or holds a non-hex digit aborts. Unset, getentropy
  * is the system's.
  */
 #define _GNU_SOURCE
@@ -57,20 +57,23 @@ static int pinned_fill(void *buf, size_t len) {
 #if defined(__APPLE__)
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/random.h>
 
-static int probe_renamex(const char *src, const char *dst, unsigned int flags) {
+static int probe_renameatx(int fromfd, const char *src, int tofd,
+                           const char *dst, unsigned int flags) {
     if (should_fail(dst)) return -1;
-    return renamex_np(src, dst, flags);
+    return renameatx_np(fromfd, src, tofd, dst, flags);
 }
 
-static void probe_random(void *buf, size_t len) {
-    if (!pinned_fill(buf, len)) arc4random_buf(buf, len);
+static int probe_random(void *buf, size_t len) {
+    if (pinned_fill(buf, len)) return 0;
+    return getentropy(buf, len);
 }
 
 __attribute__((used)) static struct { const void *with; const void *of; }
     interpose[] __attribute__((section("__DATA,__interpose"))) = {
-    { (const void *)(uintptr_t)&probe_renamex, (const void *)(uintptr_t)&renamex_np },
-    { (const void *)(uintptr_t)&probe_random, (const void *)(uintptr_t)&arc4random_buf },
+    { (const void *)(uintptr_t)&probe_renameatx, (const void *)(uintptr_t)&renameatx_np },
+    { (const void *)(uintptr_t)&probe_random, (const void *)(uintptr_t)&getentropy },
 };
 
 #elif defined(__linux__)
@@ -86,13 +89,13 @@ int renameat2(int olddirfd, const char *src, int newdirfd, const char *dst,
     return next(olddirfd, src, newdirfd, dst, flags);
 }
 
-void arc4random_buf(void *buf, size_t len) {
-    if (pinned_fill(buf, len)) return;
-    void (*next)(void *, size_t) =
-        (void (*)(void *, size_t))dlsym(RTLD_NEXT, "arc4random_buf");
-    next(buf, len);
+int getentropy(void *buf, size_t len) {
+    if (pinned_fill(buf, len)) return 0;
+    int (*next)(void *, size_t) =
+        (int (*)(void *, size_t))dlsym(RTLD_NEXT, "getentropy");
+    return next(buf, len);
 }
 
 #else
-#error "tests/probe.c interposes rename and arc4random_buf on macOS and Linux only"
+#error "tests/probe.c interposes rename and getentropy on macOS and Linux only"
 #endif

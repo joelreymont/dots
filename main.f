@@ -4,6 +4,9 @@ require src/lib/string.f
 require src/lib/fs.f
 require src/lib/fs-mutate.f
 require src/lib/fs-list.f
+require src/lib/os-file.f
+require src/lib/fd.f
+require src/lib/entropy.f
 require src/lib/process-env.f
 require src/lib/json/read.f
 require src/lib/json/write.f
@@ -866,8 +869,6 @@ variable OUT-U
    idx F-DESC FIELD$ dup STR:len 0 > if
       10 OUT-CHAR OUT-APPEND 10 OUT-CHAR
    else drop then ;
-PROCESS-SYMBOLS
-FUNCTION: FSYNC-CALL fsync ( n -- i32 ) ;FUNCTION
 2 constant FS-NO-ENTRY
 13 constant FS-ACCESS-DENIED
 17 constant FS-EXISTS
@@ -880,57 +881,52 @@ FUNCTION: FSYNC-CALL fsync ( n -- i32 ) ;FUNCTION
    reason FS-ACCESS-DENIED = s" Permission denied" ?FAIL
    reason FS-DIR-NOT-EMPTY = s" Directory not empty: " path ?ISSUE-ERROR
    E-FS-IO throw ;
-PROCESS-SYMBOLS
-FUNCTION: RENAME-CALL rename ( ^u8 ^u8 -- i32 ) ;FUNCTION
-FUNCTION: RENAME-X-CALL renamex_np ( ^u8 ^u8 u32 -- i32 ) ;FUNCTION
-FUNCTION: RENAME-AT2-CALL renameat2 ( i32 ^u8 i32 ^u8 u32 -- i32 ) ;FUNCTION
-FUNCTION: UNLINK-CALL unlink ( ^u8 -- i32 ) ;FUNCTION
-FUNCTION: RMDIR-CALL rmdir ( ^u8 -- i32 ) ;FUNCTION
+\ The errno an FS word's E-FS-IO left in FS:ERRNO, -1 when it left none, 0
+\ when the word did not throw; any other throw is not a mutation's to name.
 : FS-CAUSE ( n -- n )
-   0< if FFI:ERRNO dup 0= if drop -1 then exit then
-   0 ;
+   {: code:n :}
+   code 0= if 0 exit then
+   code E-FS-IO <> if code throw then
+   FS:ERRNO dup 0= if drop -1 then ;
 PATH-CAP 1+ SPAN-BUFFER: PATHZ2
 : RENAME-CAUSE ( str str -- n )
-   {: src:str dst:str :}
-   src FS:>PATHZ dst PATHZ2 FS:PATHZ-INTO RENAME-CALL FS-CAUSE ;
+   [: 2dup FS:RENAME-FILE ;] catch {: code:n :}
+   2drop code FS-CAUSE ;
 : RENAME-ISSUE ( str str -- )
    {: src:str dst:str :}
    src dst RENAME-CAUSE dst ?FS-MUTATION-ERROR ;
-\ macOS RENAME_EXCL is 4; Linux RENAME_NOREPLACE is 1 and AT_FDCWD is -100.
-\ Both calls refuse an occupied destination in the same rename operation.
+\ A rename that rejects an occupied destination in the same operation.
 : RENAME-NOREPLACE-CAUSE ( str str -- n )
    {: src:str dst:str :}
    src FS:>PATHZ {: src-z:^ :}
    dst PATHZ2 FS:PATHZ-INTO {: dst-z:^ :}
-   HB-TARGET-MACOS? if
-      src-z dst-z 4 RENAME-X-CALL FS-CAUSE
-   else
-      HB-TARGET-LINUX? if
-         -100 src-z -100 dst-z 1 RENAME-AT2-CALL FS-CAUSE
-      else E-FS-IO throw then
-   then ;
+   OS-FILE:AT-CWD src-z OS-FILE:AT-CWD dst-z OS-FILE:RENAME-AT-NOREPLACE
+   0< if OS-FILE:ERRNO dup 0= if drop -1 then exit then
+   0 ;
 : RENAME-ISSUE-NOREPLACE ( str str -- )
    {: src:str dst:str :}
    src dst RENAME-NOREPLACE-CAUSE
    dup FS-EXISTS = over FS-DIR-NOT-EMPTY = or s" Issue already exists" ?FAIL
    dst ?FS-MUTATION-ERROR ;
+: UNLINK-CAUSE ( str -- n )
+   [: dup FS:REMOVE-FILE ;] catch {: code:n :}
+   drop code FS-CAUSE ;
 : REMOVE-ISSUE-FILE ( str -- )
    {: path:str :}
-   path FS:>PATHZ UNLINK-CALL FS-CAUSE path ?FS-MUTATION-ERROR ;
+   path UNLINK-CAUSE path ?FS-MUTATION-ERROR ;
 : REMOVE-ISSUE-DIR ( str -- )
    {: path:str :}
-   path FS:>PATHZ RMDIR-CALL FS-CAUSE path ?FS-MUTATION-ERROR ;
-PROCESS-SYMBOLS
-FUNCTION: ACCESS-CALL access ( ^u8 i32 -- i32 ) ;FUNCTION
+   path [: dup FS:REMOVE-DIR ;] catch {: code:n :}
+   drop code FS-CAUSE path ?FS-MUTATION-ERROR ;
 : PARENT-WRITABLE? ( str -- bool )
    {: path:str :}
    path STR:len begin dup 0 > while
       dup 1- path STR:data + c@ 47 = if
-         1- path STR:data swap >str FS:>PATHZ 2 ACCESS-CALL 0= exit
+         1- path STR:data swap >str FS:>PATHZ 2 OS-FILE:ACCESS 0= exit
       then
       1-
    repeat drop
-   s" ." FS:>PATHZ 2 ACCESS-CALL 0= ;
+   s" ." FS:>PATHZ 2 OS-FILE:ACCESS 0= ;
 PTR-VARIABLE RESERVED-TEMP
 variable RESERVED-U
 variable RESERVED-FD
@@ -949,6 +945,9 @@ variable FAILED-PATH-U
 : TEMP-THROW ( n str n -- )
    {: fd:n temp:str code:n :}
    fd close temp FS:REMOVE-FILE code throw ;
+: SYNC-FAILED? ( n -- bool )
+   >FD [: dup FD:SYNC ;] catch {: code:n :}
+   drop code 0<> ;
 : RESERVE-STASH ( str -- str )
    {: path:str :}
    path FS:RESERVE-SIBLING {: temp:str fd:n :}
@@ -961,7 +960,7 @@ variable FAILED-PATH-U
    code 0= if RESERVED-TEMP @ RESERVED-U @ >str RESERVED-FD @ exit then
    code E-FS-OPEN = if
       path PARENT-WRITABLE? 0= if
-         FFI:ERRNO FS-ACCESS-DENIED = if E-ISSUE-PERMISSION throw then
+         FS:ERRNO FS-ACCESS-DENIED = if E-ISSUE-PERMISSION throw then
       then
    then
    code throw ;
@@ -975,7 +974,7 @@ variable FAILED-PATH-U
       count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
-   fd FSYNC-CALL 0<> if fd temp E-FS-IO TEMP-THROW then
+   fd SYNC-FAILED? if fd temp E-FS-IO TEMP-THROW then
    fd close
    temp ;
 \ A rename of the temp to path that failed for a nonzero reason removes the
@@ -1054,11 +1053,9 @@ variable WRITE-SRC-U
 PROCESS-SYMBOLS
 FUNCTION: GETTIME-CALL gettimeofday ( ^u8 addr -- i32 ) ;FUNCTION
 FUNCTION: LOCALTIME-CALL localtime_r ( ^u8 ^u8 -- ^u8 ) ;FUNCTION
-FUNCTION: GETCWD-CALL getcwd ( str -- ^u8 ) ;FUNCTION
-FUNCTION: RANDOM-CALL arc4random_buf ( str -- ) ;FUNCTION
 create TIMEVAL 16 allot
 create CALENDAR 64 allot
-create RANDOM-ROW 4 allot
+create RANDOM-ROW CELL allot
 create CWD-ROW 4096 allot
 create SLUG-ROW 32 allot
 variable SLUG-U
@@ -1108,17 +1105,16 @@ variable PAD-COPY
 : HEX-CHAR ( n -- n )
    dup 10 < if 48 + else 87 + then ;
 : RANDOM-SUFFIX ( -- str )
-   RANDOM-ROW 4 >str RANDOM-CALL
+   ENTROPY:RANDOM RANDOM-ROW !
    SB-RESET
    4 0 ?do
       RANDOM-ROW i + c@ dup 16 / HEX-CHAR SB-APPEND-C
       16 mod HEX-CHAR SB-APPEND-C
    loop SB$ ;
-: CWD-LEN ( -- n )
-   CWD-ROW 4096 >str GETCWD-CALL NULL-PTR = s" I/O error" ?FAIL
-   0 begin dup 4096 < while
-      dup CWD-ROW + c@ 0= if exit then 1+
-   repeat ;
+: CWD$ ( -- str )
+   s" ." FS:>PATHZ CWD-ROW 4096 SPAN:MAKE OS-FILE:REALPATH {: u:n :}
+   u 0< s" I/O error" ?FAIL
+   CWD-ROW u >str ;
 : PREFIX! ( str -- )
    {: a:str :}
    a STR:len 65536 > ?CAP-FAIL
@@ -1161,7 +1157,7 @@ variable PAD-COPY
       repeat drop
    then
    0 PREFIX-STORED !
-   CWD-LEN CWD-ROW swap >str FS:BASENAME {: base:str :}
+   CWD$ FS:BASENAME {: base:str :}
    base STR:len begin dup 0 > if base STR:data over 1- + c@ 45 = else false then while
       1-
    repeat {: trim:n :}
@@ -1957,7 +1953,7 @@ variable REOPEN-PARENT-KEEP-U
       count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
-   fd FSYNC-CALL 0<> if fd temp E-FS-IO TEMP-THROW then
+   fd SYNC-FAILED? if fd temp E-FS-IO TEMP-THROW then
    fd close
    1 REOPEN-BACKUPS +! ;
 : REOPEN-STAGE-ALL ( -- )
@@ -1988,7 +1984,7 @@ variable REOPEN-PARENT-KEEP-U
 : REOPEN-CLEAN-BACKUPS ( -- )
    0 REOPEN-CLEAN-ERROR !
    REOPEN-BACKUPS @ 0 ?do
-      i REOPEN-BACKUP$ FS:>PATHZ UNLINK-CALL FS-CAUSE
+      i REOPEN-BACKUP$ UNLINK-CAUSE
       dup 0<> if REOPEN-CLEAN-ERROR ! else drop then
    loop
    REOPEN-CLEAN-ERROR @ 0<> s" Reopened issue; temporary cleanup failed" ?FAIL ;
@@ -2433,7 +2429,8 @@ variable TREE-CAP
       PRINT-TREE-ROOT exit
    then
    ISSUE-N @ 0 ?do i ORDER @ dup TREE-ROOT? if PRINT-TREE-ROOT else drop then loop ;
-FUNCTION: STDERR-WRITE write ( n str -- n ) ;FUNCTION
+\ A warning to stderr; one that cannot be written is lost.
+: STDERR-WRITE ( str -- ) FD:STDERR swap FD:TRY-WRITE-FULL drop ;
 create OLD-ID-ROW ID-MAX allot
 variable OLD-ID-U
 create NEW-ID-ROW ID-MAX allot
@@ -2649,7 +2646,7 @@ variable SLUG-PATH-U
    RENAME-CAUSE dup FS-ACCESS-DENIED = if drop E-ISSUE-PERMISSION throw then
    dup 0<> if drop E-FS-IO throw else drop then ;
 : SLUG-UNLINK ( str -- )
-   FS:>PATHZ UNLINK-CALL FS-CAUSE
+   UNLINK-CAUSE
    dup 2 = if drop exit then
    dup FS-ACCESS-DENIED = if drop E-ISSUE-PERMISSION throw then
    dup 0<> if drop E-FS-IO throw else drop then ;
@@ -2719,7 +2716,7 @@ variable SLUG-PATH-U
    SB-RESET s" Skipping " SB-APPEND OLD-ID$ SB-APPEND
    s" : new ID " SB-APPEND RENAMED-ID$ SB-APPEND
    s"  already exists" SB-APPEND 10 SB-APPEND-C
-   SB$ 2 swap STDERR-WRITE drop ;
+   SB$ STDERR-WRITE ;
 : SLUGIFY-ONE ( n -- )
    {: idx:n :}
    idx F-ERROR REC-CELL @ 0<> if exit then
@@ -2740,7 +2737,7 @@ variable SLUG-PATH-U
       code REPORT-FAILURE
    then
    [: SLUG-CLEANUP ;] catch dup 0<> if
-      drop s" Warning: temporary cleanup failed" 2 swap STDERR-WRITE drop
+      drop s" Warning: temporary cleanup failed" STDERR-WRITE
    else drop then
    OLD-ID$ DOT-IO:PRINT s"  -> " DOT-IO:PRINT RENAMED-ID$ DOT-IO:PRINTLN
    1 SLUG-RENAMED +! ;
@@ -2749,7 +2746,7 @@ create GIT-EXEC-ROW PATH-CAP allot
    STORE? 0= if exit then
    s" .git" FS:EXISTS? 0= if exit then
    s" git" GIT-EXEC-ROW FIND-EXECUTABLE MATCH option
-      none OF s\" Warning: git not found; .dots not staged\n" 2 swap STDERR-WRITE drop ENDOF
+      none OF s\" Warning: git not found; .dots not staged\n" STDERR-WRITE ENDOF
       some OF {: path-u:n :}
          PROC-ARGV-RESET
          s" add" PROC-ARGV+
@@ -2763,7 +2760,7 @@ create GIT-EXEC-ROW PATH-CAP allot
             err OF
                SB-RESET s" Warning: git add failed with exit code " SB-APPEND
                FMT:SB-INT 10 SB-APPEND-C
-               SB$ 2 swap STDERR-WRITE drop
+               SB$ STDERR-WRITE
             ENDOF
          ;MATCH
       ENDOF
@@ -3659,7 +3656,7 @@ variable TOP-BUCKETS
    count 0= if exit then
    SB-RESET s" Warning: skipped " SB-APPEND count FMT:SB-INT
    suffix SB-APPEND 10 SB-APPEND-C
-   SB$ 2 swap STDERR-WRITE drop ;
+   SB$ STDERR-WRITE ;
 : IMPORT-HAS-PARENT? ( -- bool ) IMPORT-IDX @ F-PARENT-PRESENT REC-CELL @ 0<> ;
 \ The task or placed row the row at IMPORT-IDX names as its parent, or -1.
 : IMPORT-PARENT ( -- n )
@@ -3927,8 +3924,8 @@ variable SKIP-BUCKETS
 : CHECK-JSONL-PATH ( str -- )
    {: path:str :}
    path FS:FILE? if exit then
-   path FS:>PATHZ 0 ACCESS-CALL 0= s" Not a file: " path ?ISSUE-ERROR
-   FFI:ERRNO FS-NO-ENTRY = s" File not found: " path ?ISSUE-ERROR
+   path FS:EXISTS? s" Not a file: " path ?ISSUE-ERROR
+   FS:ERRNO FS-NO-ENTRY = s" File not found: " path ?ISSUE-ERROR
    s" I/O error" FAIL ;
 \ Run the word on the path each `--from-jsonl` names.
 : EACH-JSONL ( [ str -- ] -- )
