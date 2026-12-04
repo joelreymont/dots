@@ -18,8 +18,9 @@
 \ argument `@A` the id SAVE-ID captured as A. bin/dot runs with the store as
 \ its working directory, the null device as stdin, stdout and stderr in the
 \ files `out` and `err` beside `.dots`, and an environment of PATH, HOME (on
-\ Windows USERPROFILE and SystemRoot) and TZ=UTC only, under umask 022 off
-\ Windows, for at most RUN-MS. TREE$ is the store's `.dots` in
+\ Windows USERPROFILE and SystemRoot) and TZ=UTC only, HOME and USERPROFILE
+\ being the empty folder `home` in the suite's root, not the runner's, under
+\ umask 022 off Windows, for at most RUN-MS. TREE$ is the store's `.dots` in
 \ byte order, one line per entry: `d <path>`, `l <path> -> <target>`,
 \ `p <path>` for any other non-file, and `f <path>` followed by the file's
 \ lines, each indented two spaces, a `\` line when the bytes lack a final
@@ -110,6 +111,8 @@ variable REPO-U
 create PROBE-BUF PATH-CAP allot      \ the probe START builds, absolute
 variable PROBE-U
 create ROOT-BUF PATH-CAP allot       \ a path inside the suite's root
+create HOME-BUF PATH-CAP allot       \ the empty home START makes, absolute
+variable HOME-U
 create WALK-BUF PATH-CAP allot       \ the entry TREE$ visits
 variable WALK-U
 variable REL-AT                         \ where WALK-BUF's store-relative path starts
@@ -449,14 +452,18 @@ HB-TARGET-WINDOWS? [if]
    out 0 >= if 1 >FD out >FD PROCESS:FD else 1 >FD PROCESS:CLOSED then
    2 >FD err >FD PROCESS:FD ;
 
+\ The empty folder START makes for HOME, so no run reads the runner's.
+: HOME$ ( -- str )
+   HOME-BUF HOME-U @ >str ;
+
 \ Start the program in the store with the argv and PATH PROC-ARGV+ and PROC-ENV+
 \ built and the fd as its stdout, which LAUNCH-PATHED closes once the child
 \ holds it; -1 starts the child with stdout closed. stdin is the null device and
 \ stderr the `err` file.
 : LAUNCH-PATHED ( str n -- pid ) {: prog:str out:n :}
    HB-TARGET-WINDOWS? if
-      s" USERPROFILE" ENV-COPY  s" SystemRoot" ENV-COPY
-   else s" HOME" ENV-COPY then
+      s" USERPROFILE" HOME$ PROC-ENV+  s" SystemRoot" ENV-COPY
+   else s" HOME" HOME$ PROC-ENV+ then
    s" TZ" s" UTC" PROC-ENV+
    OPEN-NULL {: in:n :}
    s" err" OPEN-OUT {: err:n :}
@@ -501,7 +508,7 @@ HB-TARGET-WINDOWS? [if]
    s" -o" PROC-ARGV+
    PROBE-BUF PROBE-U @ >str PROC-ARGV+
    s" PATH" ENV-COPY
-   s" HOME" ENV-COPY
+   s" HOME" HOME$ PROC-ENV+
    s" probe-out" ROOT$ FS:MAKE-DIRS
    s" HABU_OUT" s" probe-out" ROOT$ PROC-ENV+
    s" probe-tmp" ROOT$ FS:MAKE-DIRS
@@ -559,6 +566,7 @@ public
       SOURCE-ROOT:CWD$ a DOT-BUF DOT-U JOIN!
    then
    DOT-BUF DOT-U @ >str FS:FILE? 0= if s" tests/run.f: no dot binary at the argument" 2 die then
+   s" home" HOME-BUF GT-PATH HOME-U !  HOME$ FS:MAKE-DIRS
    BUILD-PROBE
    MASK-FILES
    TEXT 256 BUF:N>BLEN BUF:INIT
