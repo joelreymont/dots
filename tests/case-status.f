@@ -8,8 +8,10 @@ require dot.f
 using DOT-T
 package DOT-STATUS
 
-$180 constant OWNER-ONLY                \ rw-------
-$1A4 constant SHARED-READ               \ rw-r--r--
+\ rw------- and rw-r--r--; Windows stat reports only r--r--r-- or rw-rw-rw-,
+\ READONLY being the one bit there.
+: OWNER-ONLY ( -- n ) HB-TARGET-WINDOWS? if $124 else $180 then ;
+: SHARED-READ ( -- n ) HB-TARGET-WINDOWS? if $1B6 else $1A4 then ;
 
 s" status" SECTION
 

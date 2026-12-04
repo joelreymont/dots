@@ -120,6 +120,11 @@ create CASE-BUF NAME-CAP allot
 variable CASE-U
 create LABEL-BUF LABEL-CAP allot
 variable LABEL-U
+create ICACLS-BUF PATH-CAP allot     \ Windows' icacls.exe, absolute
+variable ICACLS-U
+4096 constant ICACLS-CAP                \ the most of each icacls stream kept
+create ICACLS-OUT ICACLS-CAP allot
+create ICACLS-ERR ICACLS-CAP allot
 create IDS ID-MAX ID-CAP * allot
 create ID-US ID-MAX cells allot
 variable RC                             \ the last command's rc; RUN-MS passing is 124
@@ -592,10 +597,54 @@ HB-TARGET-WINDOWS? 0= [if]
 \ restores it.
 $16D constant READ-ONLY                 \ r-xr-xr-x
 $1ED constant WRITABLE                  \ rwxr-xr-x
+$100 constant OWNER-R                   \ r--------
+$80 constant OWNER-W                    \ -w-------
 
-\ Set the permission bits of `.dots/<path>`; `.` is `.dots` itself.
+\ Stage icacls's argv `.dots/<path> /remove:d *S-1-1-0`; a `/deny` staged
+\ after it makes one run leave Everyone exactly the denies it names.
+: ICACLS-ARGV ( str -- ) {: path:str :}
+   PROC-ARGV-ENV-RESET
+   path DOTS$ PROC-ARGV+
+   s" /remove:d" PROC-ARGV+ s" *S-1-1-0" PROC-ARGV+ ;
+: ICACLS ( -- )
+   s" SystemRoot" ENV-COPY
+   SB-RESET s" SystemRoot" GETENV SB-APPEND s" \System32\icacls.exe" SB-APPEND
+   SB$ ICACLS-BUF PATH-CAP >str ICACLS-U COPY!
+   ICACLS-BUF ICACLS-U @ >str
+   ICACLS-OUT ICACLS-CAP >LEN ICACLS-ERR ICACLS-CAP >LEN RUN-MS >MS
+   RUN-ARGV-ENV-CAPTURE
+   MATCH result
+      ok OF PCAP-CAPTURED:UNMAKE 2drop ENDOF
+      err OF PCAP-FAILED:UNMAKE {: o:len e:len c:rc :}
+         s" icacls" LABEL GT-FAIL+
+         s" runner: icacls rc " type c RC>N FMT:.INT cr
+         ICACLS-OUT o LEN>N >str type
+         ICACLS-ERR e LEN>N >str type
+      ENDOF
+   ;MATCH ;
+
+\ Set the permission bits of `.dots/<path>`; `.` is `.dots` itself. On Windows,
+\ where READONLY stops neither entry changes nor reads, cleared owner bits deny Everyone.
 : MODE ( str n -- ) {: path:str mode:n :}
-   path DOTS$ mode FS:CHMOD-MODE ;
+   HB-TARGET-WINDOWS? 0= if path DOTS$ mode FS:CHMOD-MODE exit then
+   mode OWNER-R and 0= {: no-r:bool :}
+   path DOTS$ FS:DIR? if
+      mode OWNER-W and 0= {: no-w:bool :}
+      path ICACLS-ARGV
+      no-r no-w or if
+         s" /deny" PROC-ARGV+
+         no-r no-w and if s" *S-1-1-0:(RD,WD,AD,DC,DE)" PROC-ARGV+
+         else no-r if s" *S-1-1-0:(RD)" PROC-ARGV+
+         else s" *S-1-1-0:(WD,AD,DC,DE)" PROC-ARGV+ then then
+         \ Else a child's own DELETE lets it move.
+         no-w if s" *S-1-1-0:(OI)(CI)(NP)(IO)(DE)" PROC-ARGV+ then
+      then
+      ICACLS exit
+   then
+   path DOTS$ mode FS:CHMOD-MODE
+   path ICACLS-ARGV
+   no-r if s" /deny" PROC-ARGV+ s" *S-1-1-0:(RD)" PROC-ARGV+ then
+   ICACLS ;
 
 \ Remove the directory tree `.dots/<path>`.
 : RM-DIR ( str -- )
