@@ -1,6 +1,7 @@
 \ Checked CLI output: partial writes continue; failed writes are fatal.
 require src/lib/fd.f
 require src/lib/fmt.f
+require src/lib/os-file.f
 
 package DOT-IO
 create CHAR-BUF 1 allot
@@ -18,7 +19,7 @@ public
    INIT-OUTPUT
    0 begin dup a STR:len < while
       {: at:n :}
-      1 a STR:data at + a STR:len at - >str write
+      1 a STR:data at + a STR:len at - >str OS-FILE:WRITE
       {: written:n :}
       written 0 <= if WRITE-FAIL then
       at written +

@@ -109,7 +109,7 @@ DYNAMIC-BUFFER SORT-BUF n
    id STR:len 0= if prefix FAIL then
    0 begin dup prefix STR:len < while
       {: at:n :}
-      2 prefix STR:data at + prefix STR:len at - >str write
+      2 prefix STR:data at + prefix STR:len at - >str OS-FILE:WRITE
       {: written:n :}
       written 0 <= if prefix STR:len else at written + then
    repeat drop
@@ -946,7 +946,7 @@ variable FAILED-PATH-U
    code throw ;
 : TEMP-THROW ( n str n -- )
    {: fd:n temp:str code:n :}
-   fd close temp FS:REMOVE-FILE code throw ;
+   fd OS-FILE:CLOSE temp FS:REMOVE-FILE code throw ;
 : SYNC-FAILED? ( n -- bool )
    >FD [: dup FD:SYNC ;] catch {: code:n :}
    drop code 0<> ;
@@ -972,12 +972,13 @@ variable FAILED-PATH-U
    path RESERVE-ISSUE-SIBLING {: temp:str fd:n :}
    0 begin dup src STR:len < while
       {: off:n :}
-      fd src STR:data off + src STR:len off - >str write {: count:n :}
+      fd src STR:data off + src STR:len off - >str
+      OS-FILE:WRITE {: count:n :}
       count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
    fd SYNC-FAILED? if fd temp E-FS-IO TEMP-THROW then
-   fd close
+   fd OS-FILE:CLOSE
    temp ;
 \ A rename of the temp to path that failed for a nonzero reason removes the
 \ temp and throws the failure dot names.
@@ -1942,12 +1943,13 @@ variable REOPEN-PARENT-KEEP-U
    temp STR:len at cells REOPEN-BACKUP-US + !
    0 begin dup size < while
       {: off:n :}
-      fd FILE-BUF off + size off - >str write {: count:n :}
+      fd FILE-BUF off + size off - >str
+      OS-FILE:WRITE {: count:n :}
       count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
    fd SYNC-FAILED? if fd temp E-FS-IO TEMP-THROW then
-   fd close
+   fd OS-FILE:CLOSE
    1 REOPEN-BACKUPS +! ;
 : REOPEN-STAGE-ALL ( -- )
    0 REOPEN-BACKUPS !
@@ -2615,12 +2617,12 @@ variable SLUG-PATH-U
 : SLUG-STAGE-ONE ( n -- )
    {: idx:n :}
    idx 0 SLUG-STORED$ RESERVE-ISSUE-SIBLING {: stage:str stage-fd:n :}
-   stage-fd close
+   stage-fd OS-FILE:CLOSE
    stage idx 2 SLUG-STORE
    idx SERIALIZE
    idx 2 SLUG-STORED$ OUT$ WRITE-ATOMIC-THROW
    idx 0 SLUG-STORED$ RESERVE-ISSUE-SIBLING {: backup:str backup-fd:n :}
-   backup-fd close
+   backup-fd OS-FILE:CLOSE
    backup idx 4 SLUG-STORE ;
 : SLUG-STAGE ( -- )
    ISSUE-N @ 0 ?do
@@ -2744,10 +2746,11 @@ create GIT-EXEC-ROW PATH-CAP allot
          PROC-ARGV-RESET
          s" add" PROC-ARGV+
          s" .dots" PROC-ARGV+
-         s" /dev/null" FS:>PATHZ FS:O-WRONLY FS:MODE-0644 open {: sink:n :}
+         OS-FILE:NULL-PATH STR:data FS:O-WRONLY FS:MODE-0644
+         OS-FILE:OPEN {: sink:n :}
          PROC-ENV-INHERIT-MISSING
          GIT-EXEC-ROW path-u >str -1 >FD sink >FD sink >FD PROC-RUN-ARGV-ENV-IO-RC
-         sink close
+         sink OS-FILE:CLOSE
          MATCH result
             ok OF drop ENDOF
             err OF
@@ -2788,17 +2791,18 @@ create JSONL-DECODE-BUF 1048576 allot
 : JSONL-CLOSE ( -- )
    JSONL-LIVE @ 0= if exit then
    0 JSONL-LIVE !
-   JSONL-FD @ close-rc 0<> if
+   JSONL-FD @ OS-FILE:CLOSE-ERRNO 0<> if
       s" jsonl: close failed" EXIT-STATUS:SYSTEM die
    then
    JSONL-READER JSON:READ-DISPOSE ;
 : JSONL-OPEN ( str -- )
-   FS:>PATHZ open-rd {: fd:n :}
+   FS:>PATHZ OS-FILE:OPEN-RD {: fd:n :}
    fd 0 < if E-FS-OPEN throw then
    fd JSONL-FD ! 0 JSONL-POS ! 0 JSONL-END ! 1 JSONL-LIVE ! ;
 \ Only a zero read is the end.
 : JSONL-FILL ( -- bool )
-   JSONL-FD @ JSONL-BLOCK JSONL-BLOCK-BYTES SPAN:MAKE read {: got:n :}
+   JSONL-FD @ JSONL-BLOCK JSONL-BLOCK-BYTES SPAN:MAKE
+   OS-FILE:READ {: got:n :}
    got 0 < if E-FS-IO throw then
    0 JSONL-POS ! got JSONL-END !
    got 0 > ;

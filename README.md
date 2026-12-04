@@ -6,7 +6,7 @@ Fast task tracking in plain Markdown files. Dots is a single native Habu CLI;
 tasks live in `.dots/` and can be read, edited, and versioned with ordinary
 file tools. It needs no database or server at runtime.
 
-The current stripped Linux arm64 binary is **356,936 bytes** (about 349 KiB).
+The current stripped Linux arm64 binary is **357,064 bytes** (about 349 KiB).
 
 ## Install from source
 
