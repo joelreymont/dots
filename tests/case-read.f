@@ -1055,6 +1055,8 @@ s" nested-archive-find" ' NESTED-ARCHIVE-FIND DOT-CASE
 ;
 s" orphan-folder" ' ORPHAN-FOLDER DOT-CASE
 
+\ An NTFS name cannot hold a newline.
+HB-TARGET-WINDOWS? 0= [if]
 : NEWLINE-NAME ( -- )
    s\" odd\nname.md" s" Odd name" s" open" 2 PUT-ISSUE
    s" ls|--json" RUN
@@ -1064,6 +1066,7 @@ s" orphan-folder" ' ORPHAN-FOLDER DOT-CASE
    s\" d .dots\nd .dots/archive\nf .dots/odd\nname.md\n  ---\n  title: Odd name\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" TREE=
 ;
 s" newline-name" ' NEWLINE-NAME DOT-CASE
+[then]
 
 \ ---- missing store pieces ----------------------------------------------------
 

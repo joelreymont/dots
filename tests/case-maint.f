@@ -479,6 +479,8 @@ s" fix-orphan-folder" ' FIX-ORPHAN-FOLDER DOT-CASE
 s" fix-no-store" ' FIX-NO-STORE DOT-CASE
 
 \ The orphan file's name holds a newline; it moves to the top like any other.
+\ An NTFS name cannot hold a newline.
+HB-TARGET-WINDOWS? 0= [if]
 : FIX-NEWLINE-NAME ( -- )
    s\" orphan/odd\nname.md" s" Orphan newline child" s" open" 2 PUT-ISSUE
    s" fix" RUN
@@ -488,6 +490,7 @@ s" fix-no-store" ' FIX-NO-STORE DOT-CASE
    s\" d .dots\nd .dots/archive\nf .dots/odd\nname.md\n  ---\n  title: Orphan newline child\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" TREE=
 ;
 s" fix-newline-name" ' FIX-NEWLINE-NAME DOT-CASE
+[then]
 
 : FIX-OWNED-FOLDER ( -- )
    s" p/p.md" s" P" s" open" 2 PUT-ISSUE

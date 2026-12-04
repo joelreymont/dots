@@ -1750,6 +1750,8 @@ s" pinned-free-long-path" ' PINNED-FREE-LONG-PATH DOT-CASE
 
 \ A child whose path would pass PATH-CAP is refused before p gains a
 \ folder. The tree is read with the top folder renamed back to `a`.
+\ Windows cannot seed a path this near PATH-CAP: it is over Windows' path bound.
+HB-TARGET-WINDOWS? 0= [if]
 : PINNED-PARENT-PATH-TOO-LONG ( -- )
    PINNED-STORE
    LONG BUF:CLEAR s" a/" L+ D-NAME DEEP-PARENT+ s" /p.md" L+
@@ -1780,11 +1782,14 @@ f .dots/config
    L$ TREE=
 ;
 s" pinned-parent-path-too-long" ' PINNED-PARENT-PATH-TOO-LONG DOT-CASE
+[then]
 
 \ With a 210-byte last folder, p's own folder for the 20-byte id is PATH-CAP
 \ - 18 bytes: the child's file there, PATH-CAP bytes, fits PATH-CAP, but p's
 \ own file there, PATH-CAP + 6 bytes, does not. add is rejected before p gains
 \ a folder.
+\ Windows cannot seed a path this near PATH-CAP: it is over Windows' path bound.
+HB-TARGET-WINDOWS? 0= [if]
 210 constant OWN-D-NAME                 \ the last folder that bounds p's own path
 : PINNED-PARENT-OWN-PATH-TOO-LONG ( -- )
    PINNED-STORE
@@ -1816,6 +1821,7 @@ f .dots/config
    L$ TREE=
 ;
 s" pinned-parent-own-path-too-long" ' PINNED-PARENT-OWN-PATH-TOO-LONG DOT-CASE
+[then]
 
 \ A link where p's own folder goes is no folder: add moves nothing and writes
 \ nothing through it, so the outside folder stays empty.

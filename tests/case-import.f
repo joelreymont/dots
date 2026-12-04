@@ -1510,6 +1510,8 @@ s" parent-not-directory" ' PARENT-NOT-DIRECTORY DOT-CASE
 \ there, PATH-CAP - 6 bytes, fits PATH-CAP, but the 9-byte id's file, PATH-CAP
 \ + 2 bytes, does not. The import ends before p gains a folder, as add -P is
 \ rejected. The tree is read with the top folder renamed back to `a`.
+\ Windows cannot seed a path this near PATH-CAP: it is over Windows' path bound.
+HB-TARGET-WINDOWS? 0= [if]
 : CHILD-PATH-TOO-LONG ( -- )
    LONG BUF:CLEAR s" a/" L+ D-NAME DEEP-PARENT+ s" /p.md" L+
    L$ s" P" s" open" 1 PUT-ISSUE
@@ -1528,6 +1530,7 @@ s" parent-not-directory" ' PARENT-NOT-DIRECTORY DOT-CASE
    L$ TREE=
 ;
 s" child-path-too-long" ' CHILD-PATH-TOO-LONG DOT-CASE
+[then]
 
 \ Strings given as byte arrays are written as their bytes.
 : BYTE-STRINGS ( -- )

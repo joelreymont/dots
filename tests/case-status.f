@@ -1093,6 +1093,8 @@ l .dots/x/x.md -> ../../outside.md
 ;
 s" off-legacy-linked-owner" ' OFF-LEGACY-LINKED-OWNER DOT-CASE
 
+\ Windows cannot seed a path this near PATH-CAP: it is over Windows' path bound.
+HB-TARGET-WINDOWS? 0= [if]
 NAME-MAX 3 - constant FILE-ID-MAX       \ the longest id a task file <id>.md names
 
 \ C's file in the own folder its legacy folder needs would be PATH-CAP + 5
@@ -1117,6 +1119,7 @@ NAME-MAX 3 - constant FILE-ID-MAX       \ the longest id a task file <id>.md nam
    L$ TREE=
 ;
 s" off-legacy-path-cap" ' OFF-LEGACY-PATH-CAP DOT-CASE
+[then]
 
 \ Two closed tasks C own C's legacy folder: the close refuses before it moves,
 \ and the reopen of the same family, archived, refuses the same way.
