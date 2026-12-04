@@ -81,6 +81,7 @@ require src/lib/engine-id.f
 require src/lib/fmt.f
 require src/lib/ffi-abi.f
 require src/lib/test/runner.f
+require src/lib/adt/result.f
 
 package DOT-T
 
