@@ -954,6 +954,8 @@ s" closed-row-archive-symlink" ' CLOSED-ROW-ARCHIVE-SYMLINK DOT-CASE
 
 \ A closed parentless row whose archive file is taken by a pipe is skipped and
 \ counted, never opened or written; the row after it is placed as usual.
+\ Windows has no named pipe inside a folder.
+HB-TARGET-WINDOWS? 0= [if]
 : ARCHIVE-FILE-TAKEN ( -- )
    s" archive/p.md" PUT-FIFO
    s\" {\"id\":\"p\",\"title\":\"P\",\"status\":\"closed\",\"priority\":1,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\"}
@@ -978,6 +980,7 @@ p .dots/archive/p.md
 " TREE=
 ;
 s" archive-file-taken" ' ARCHIVE-FILE-TAKEN DOT-CASE
+[then]
 
 \ Rows naming a nested parent: the child goes in the parent's own folder, made
 \ where the parent lives, and the blocker gets its edge.

@@ -943,6 +943,8 @@ s" ls-skips-symlinks" ' LS-SKIPS-SYMLINKS DOT-CASE
 s" show-symlink" ' SHOW-SYMLINK DOT-CASE
 
 \ A named pipe is never opened: reading one would block.
+\ Windows has no named pipe inside a folder.
+HB-TARGET-WINDOWS? 0= [if]
 : LS-SKIPS-FIFOS ( -- )
    s" a.md" s" A" s" open" 1 PUT-ISSUE
    s" p/p.md" s" P" s" open" 2 PUT-ISSUE
@@ -976,7 +978,10 @@ p .dots/pipe.md
 " TREE=
 ;
 s" ls-skips-fifos" ' LS-SKIPS-FIFOS DOT-CASE
+[then]
 
+\ Windows has no named pipe inside a folder.
+HB-TARGET-WINDOWS? 0= [if]
 : SHOW-FIFO ( -- )
    s" a.md" s" A" s" open" 1 PUT-ISSUE
    s" pipe.md" PUT-FIFO
@@ -987,6 +992,7 @@ s" ls-skips-fifos" ' LS-SKIPS-FIFOS DOT-CASE
    s\" d .dots\nf .dots/a.md\n  ---\n  title: A\n  status: open\n  priority: 1\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\nd .dots/archive\np .dots/pipe.md\n" TREE=
 ;
 s" show-fifo" ' SHOW-FIFO DOT-CASE
+[then]
 
 \ ---- folders ----------------------------------------------------------------
 

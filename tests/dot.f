@@ -16,9 +16,10 @@
 \ argument is dot's argv with `|` between arguments: `s" add|Fix it|-d|"` is
 \ `dot add "Fix it" -d ""`, the empty string no argument at all, and an
 \ argument `@A` the id SAVE-ID captured as A. bin/dot runs with the store as
-\ its working directory, /dev/null as stdin, stdout and stderr in the files
-\ `out` and `err` beside `.dots`, and an environment of PATH, HOME and TZ=UTC
-\ only, under umask 022, for at most RUN-MS. TREE$ is the store's `.dots` in
+\ its working directory, the null device as stdin, stdout and stderr in the
+\ files `out` and `err` beside `.dots`, and an environment of PATH, HOME (on
+\ Windows USERPROFILE and SystemRoot) and TZ=UTC only, under umask 022 off
+\ Windows, for at most RUN-MS. TREE$ is the store's `.dots` in
 \ byte order, one line per entry: `d <path>`, `l <path> -> <target>`,
 \ `p <path>` for any other non-file, and `f <path>` followed by the file's
 \ lines, each indented two spaces, a `\` line when the bytes lack a final
@@ -53,15 +54,15 @@
 \ RUN-NO-GIT runs dot as RUN does with PATH the empty directory `no-git`
 \ beside `.dots`, so dot finds no git.
 \ GIT runs git in the store as RUN runs dot, so RC=, OUT= and ERR= check git's
-\ rc and output. RUN-HB runs `hb --load <script> -- <main.f>`
+\ rc and output. RUN-HB runs this hb with `--load <script> -- <main.f>`
 \ as RUN runs bin/dot, for a probe script that loads dot's source to reach a
 \ path no command can. RUN's other variants give dot another stdout:
 \ RUN-CLOSED none, fd 1 closed; RUN-BROKEN a pipe with no reader; RUN-READONLY
-\ /dev/null opened read-only; `n RUN-PIPE` a pipe the harness reads n bytes at
-\ a time to EOF, and `n RUN-HANGUP` one it closes after the first n bytes, both
-\ keeping what they read in `out`. SPAWN starts dot and WAIT reaps it, for
-\ concurrent writers; after `n CHILD` both and the checks use `out-<n>` and
-\ `err-<n>`.
+\ the null device opened read-only; `n RUN-PIPE` a pipe the harness reads n
+\ bytes at a time to EOF, and `n RUN-HANGUP` one it closes after the first n
+\ bytes, both keeping what they read in `out`. SPAWN starts dot and WAIT
+\ reaps it, for concurrent writers; after `n CHILD` both and the checks use
+\ `out-<n>` and `err-<n>`.
 \
 \ Beside RC=, OUT=, ERR= and TREE=, MODE= checks a path's permission bits,
 \ SAME-LINE that two files hold the same line under a prefix, unmasked, and
@@ -73,6 +74,7 @@ require src/lib/fs.f
 require src/lib/fs-mutate.f
 require src/lib/fs-list.f
 require src/lib/fs-lock.f
+require src/lib/os-file.f
 require src/lib/fd.f
 require src/lib/process.f
 require src/lib/process-argv.f
@@ -105,7 +107,6 @@ create FILE-BUF PATH-CAP allot       \ a path inside the store
 variable FILE-U
 create REPO-BUF PATH-CAP allot       \ a path inside the repository
 variable REPO-U
-create HB-BUF PATH-CAP allot         \ the installed hb, absolute
 create PROBE-BUF PATH-CAP allot      \ the probe START builds, absolute
 variable PROBE-U
 create ROOT-BUF PATH-CAP allot       \ a path inside the suite's root
@@ -309,8 +310,7 @@ variable NAMES-U
 
 : SNAP-LINK ( -- )
    s" l" ENTRY s"  -> " SNAP B+
-   WALK$ FS:>PATHZ LINK-BUF readlink {: n:n :}
-   n 0 < if E-FS-IO throw then
+   WALK$ LINK-BUF FS:READ-LINK {: n:n :}
    LINK-BUF SPAN:$ STR:data n >str SNAP B+ 10 SNAP BUF:APPEND-BYTE ;
 
 \ Append the name, NUL-ended: a name holds any byte but NUL and `/`.
@@ -385,10 +385,18 @@ variable BEST
    repeat drop
    a STR:data 0 >str ;
 
+\ Windows has neither call: no named pipe is a directory entry, and no umask.
+HB-TARGET-WINDOWS? 0= [if]
 PROCESS-SYMBOLS
 FUNCTION: MKFIFO-CALL mkfifo ( ^u8 u32 -- i32 ) ;FUNCTION
 FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 420 constant FIFO-MODE                  \ 0644
+: MASK-FILES ( -- ) UMASK SET-UMASK drop ;
+[then]
+\ A new file on Windows takes its rights from its folder's inherited ACEs.
+HB-TARGET-WINDOWS? [if]
+: MASK-FILES ( -- ) ;
+[then]
 
 \ ---- running dot ----------------------------------------------------------------
 
@@ -418,7 +426,7 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
    a STREAM$ FS:OPEN-APPEND-FD ;
 
 : OPEN-NULL ( -- n )
-   s" /dev/null" FS:>PATHZ open-rd {: fd:n :}
+   OS-FILE:NULL-PATH STR:data OS-FILE:OPEN-RD {: fd:n :}
    fd 0 < if E-FS-OPEN throw then
    fd ;
 
@@ -438,10 +446,12 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 
 \ Start the program in the store with the argv and PATH PROC-ARGV+ and PROC-ENV+
 \ built and the fd as its stdout, which LAUNCH-PATHED closes once the child
-\ holds it; -1 starts the child with stdout closed. stdin is /dev/null and
+\ holds it; -1 starts the child with stdout closed. stdin is the null device and
 \ stderr the `err` file.
 : LAUNCH-PATHED ( str n -- pid ) {: prog:str out:n :}
-   s" HOME" ENV-COPY
+   HB-TARGET-WINDOWS? if
+      s" USERPROFILE" ENV-COPY  s" SystemRoot" ENV-COPY
+   else s" HOME" ENV-COPY then
    s" TZ" s" UTC" PROC-ENV+
    OPEN-NULL {: in:n :}
    s" err" OPEN-OUT {: err:n :}
@@ -538,14 +548,14 @@ public
    SCRIPT-ARGC 1 <> if s" usage: hb --load tests/run.f -- bin/dot" 2 die then
    s" dots" GT-START
    0 SCRIPT-ARGV$ {: a:str :}
-   a STR:len 0 > a STR:data c@ [char] / = and if
+   a PATH-ABSOLUTE? if
       a DOT-BUF PATH-CAP >str DOT-U COPY!
    else
       SOURCE-ROOT:CWD$ a DOT-BUF DOT-U JOIN!
    then
    DOT-BUF DOT-U @ >str FS:FILE? 0= if s" tests/run.f: no dot binary at the argument" 2 die then
    BUILD-PROBE
-   UMASK SET-UMASK drop
+   MASK-FILES
    TEXT 256 BUF:N>BLEN BUF:INIT
    SNAP 4096 BUF:N>BLEN BUF:INIT
    MASKED 4096 BUF:N>BLEN BUF:INIT
@@ -572,9 +582,11 @@ public
    path DOTS$ PARENTS
    target path DOTS$ FS:MAKE-SYMLINK ;
 
-\ Make `.dots/<path>` a named pipe.
+\ Make `.dots/<path>` a named pipe, which Windows keeps outside every folder.
+HB-TARGET-WINDOWS? 0= [if]
 : PUT-FIFO ( str -- )
    DOTS$ FS:>PATHZ FIFO-MODE MKFIFO-CALL 0<> if E-FS-IO throw then ;
+[then]
 
 \ Bits for MODE: READ-ONLY refuses new entries in a directory, WRITABLE
 \ restores it.
@@ -708,16 +720,16 @@ PATH-CAP 511 - 256 / constant MID-N     \ the deep path's 255-byte folders below
    a ARGV+
    GIT-BUF gu >str s" out" OPEN-OUT LAUNCH WAIT ;
 
-\ Run `hb --load <script> -- <main.f>` in the store as RUN runs bin/dot, the
-\ script a path from the repository root: a probe that loads dot's source.
+\ Run this hb with `--load <script> -- <main.f>` in the store as RUN runs
+\ bin/dot, the script a path from the repository root: a probe that loads
+\ dot's source.
 : RUN-HB ( str -- ) {: a:str :}
    PROC-ARGV-ENV-RESET
    s" --load" PROC-ARGV+
    a REPO$ PROC-ARGV+
    s" --" PROC-ARGV+
    s" main.f" REPO$ PROC-ARGV+
-   s" hb" HB-BUF RESOLVE-EXECUTABLE {: hbu:n :}
-   HB-BUF hbu >str s" out" OPEN-OUT LAUNCH WAIT ;
+   ENGINE-ID:OWN-PATH s" out" OPEN-OUT LAUNCH WAIT ;
 
 private
 
@@ -752,7 +764,7 @@ public
    rd FD>N CLOSE
    a DOT-ARGV wr FD>N LAUNCH WAIT ;
 
-\ Run bin/dot with its stdout /dev/null opened read-only.
+\ Run bin/dot with its stdout the null device opened read-only.
 : RUN-READONLY ( str -- )
    DOT-ARGV OPEN-NULL LAUNCH WAIT ;
 

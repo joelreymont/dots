@@ -595,6 +595,8 @@ s" init-absent-jsonl" ' INIT-ABSENT-JSONL DOT-CASE
 \ init reports an import path it cannot inspect, under a directory it may not
 \ search, as an I/O error before it creates anything. `.dots/../p` needs
 \ `.dots`, so p's mode is set through MODE first and restored through its path.
+\ Windows lets every user traverse a folder it may not search.
+HB-TARGET-WINDOWS? 0= [if]
 : INIT-JSONL-UNREADABLE-DIR ( -- )
    s" p" FILE$ FS:MAKE-DIRS
    s" ../p" 0 MODE
@@ -607,6 +609,7 @@ s" init-absent-jsonl" ' INIT-ABSENT-JSONL DOT-CASE
    s" " TREE=
 ;
 s" init-jsonl-unreadable-dir" ' INIT-JSONL-UNREADABLE-DIR DOT-CASE
+[then]
 
 : UPDATE-INVALID-STATUS-FIRST ( -- )
    s" update|absent|--status|mystery" RUN
