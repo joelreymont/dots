@@ -27,15 +27,16 @@ hb --load tests/run.f -- bin/dot
 Each case seeds a synthetic store in a temporary directory, runs `bin/dot` in
 it and checks the exact exit status, stdout, stderr and resulting `.dots` tree.
 The run prints PASS or FAIL per case and exits 0 only when every case passed.
-The run compiles `tests/probe.c`, an interposer that pins add's random id
-and fails a rename mid-slugify, with `cc` and fails without it. `tests/dot.f` documents the case
-form.
+Cases that pin add's random id, fail a no-replace rename partway through a
+command or fail file writes run `tests/probe.f`, built once per suite run from
+dot's source, which rebinds dot's fault seams. `tests/dot.f` documents the case form.
 
 ## Source invariants
 
-- `main.f` implements the CLI and filesystem behavior; `abbrev.f` supplies the
-  abbreviation map, `io.f` checks CLI I/O, and `lock.f` serializes mutating
-  commands before they load state. Keep them under the Habu build.
+- `dot.f` is the program's entry; `main.f` implements the CLI and filesystem
+  behavior; `abbrev.f` supplies the abbreviation map, `io.f` checks CLI I/O,
+  and `lock.f` serializes mutating commands before they load state. Keep them
+  under the Habu build.
 - `.dots/` is repository task history. Do not migrate, rewrite, or discard it
   as part of a language or build change.
 - Keep generated binaries and compiler cache out of commits. Update the size

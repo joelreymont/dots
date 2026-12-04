@@ -1755,7 +1755,7 @@ s" pinned-free-long-path" ' PINNED-FREE-LONG-PATH DOT-CASE
    LONG BUF:CLEAR s" a/" L+ D-NAME DEEP-PARENT+ s" /p.md" L+
    L$ s" P" s" open" 2 PUT-ISSUE
    true MOVE-TOP
-   s" add|Kid|-P|p" RUN-PINNED
+   s" add|Kid|-P|p" RUN
    1 RC=
    s" " OUT=
    s\" I/O error\n" ERR=
@@ -1791,7 +1791,7 @@ s" pinned-parent-path-too-long" ' PINNED-PARENT-PATH-TOO-LONG DOT-CASE
    LONG BUF:CLEAR s" a/" L+ OWN-D-NAME DEEP-PARENT+ s" /pppppppppppppppppppp.md" L+
    L$ s" P" s" open" 2 PUT-ISSUE
    true MOVE-TOP
-   s" add|Kid|-P|pppppppppppppppppppp" RUN-PINNED
+   s" add|Kid|-P|pppppppppppppppppppp" RUN
    1 RC=
    s" " OUT=
    s\" I/O error\n" ERR=
@@ -1824,7 +1824,7 @@ s" pinned-parent-own-path-too-long" ' PINNED-PARENT-OWN-PATH-TOO-LONG DOT-CASE
    s" p.md" s" P" s" open" 2 PUT-ISSUE
    s" outside" FILE$ FS:MAKE-DIRS
    s" ../outside" s" p" LINK
-   s" add|Kid|-P|p" RUN-PINNED
+   s" add|Kid|-P|p" RUN
    1 RC=
    s" " OUT=
    s\" Not a directory: .dots/p\n" ERR=
@@ -1893,7 +1893,7 @@ s" parent-folder-symlink-no-config" ' PARENT-FOLDER-SYMLINK-NO-CONFIG DOT-CASE
    PINNED-STORE
    s" p.md" s" P" s" open" 2 PUT-ISSUE
    s" p" s\" text\n" PUT
-   s" add|Kid|-P|p" RUN-PINNED
+   s" add|Kid|-P|p" RUN
    1 RC=
    s" " OUT=
    s\" Not a directory: .dots/p\n" ERR=

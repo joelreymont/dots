@@ -6,4 +6,4 @@ habu_root=$(dirname -- "$(dirname -- "$(readlink -f -- "$hb")")")
 mkdir -p "$project/bin" "$project/.build/out" "$project/.build/tmp"
 cd "$habu_root"
 HABU_OUT="$project/.build/out" TMPDIR="$project/.build/tmp" \
-  bin/hb --load tools/hb-build.f -- --size-report "$project/main.f" -o "$project/bin/dot"
+  bin/hb --load tools/hb-build.f -- --size-report "$project/dot.f" -o "$project/bin/dot"

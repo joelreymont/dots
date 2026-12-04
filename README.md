@@ -104,8 +104,9 @@ hb --load tests/run.f -- bin/dot
 The harness runs each case in a synthetic store in a temporary directory and
 checks the exact exit status, stdout, stderr and resulting `.dots` tree; it
 never touches the repository's `.dots/`. It exits 0 only when every case
-passes. It compiles `tests/probe.c`, an interposer that pins add's random
-id and fails a rename mid-slugify, with `cc`. Rebuild and rerun after a toolchain or source change.
+passes. Cases that pin add's random id, fail a no-replace rename partway
+through a command or fail file writes run dot's source through
+`tests/probe.f`, which rebinds dot's fault seams. Rebuild and rerun after a toolchain or source change.
 
 ## Migrating from beads
 

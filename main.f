@@ -905,9 +905,14 @@ PATH-CAP 1+ SPAN-BUFFER: PATHZ2
    OS-FILE:AT-CWD src-z OS-FILE:AT-CWD dst-z OS-FILE:RENAME-AT-NOREPLACE
    0< if OS-FILE:ERRNO dup 0= if drop -1 then exit then
    0 ;
+\ Deferred so a test can fail one no-replace rename.
+defer NOREPLACE-CAUSE ( str str -- n )
+: NOREPLACE-CAUSE-DEFAULT ( -- )
+   [: RENAME-NOREPLACE-CAUSE ;] is NOREPLACE-CAUSE ;
+NOREPLACE-CAUSE-DEFAULT
 : RENAME-ISSUE-NOREPLACE ( str str -- )
    {: src:str dst:str :}
-   src dst RENAME-NOREPLACE-CAUSE
+   src dst NOREPLACE-CAUSE
    dup FS-EXISTS = over FS-DIR-NOT-EMPTY = or s" Issue already exists" ?FAIL
    dst ?FS-MUTATION-ERROR ;
 : UNLINK-CAUSE ( str -- n )
@@ -966,6 +971,11 @@ variable FAILED-PATH-U
       then
    then
    code throw ;
+\ Deferred so a test can fail every file write.
+defer FILE-WRITE ( n str -- n )
+: FILE-WRITE-DEFAULT ( -- )
+   [: OS-FILE:WRITE ;] is FILE-WRITE ;
+FILE-WRITE-DEFAULT
 \ Write src to a new temp beside path, synced and closed: the temp's path.
 : WRITE-TEMP ( str str -- str )
    {: path:str src:str :}
@@ -973,7 +983,7 @@ variable FAILED-PATH-U
    0 begin dup src STR:len < while
       {: off:n :}
       fd src STR:data off + src STR:len off - >str
-      OS-FILE:WRITE {: count:n :}
+      FILE-WRITE {: count:n :}
       count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
@@ -998,7 +1008,7 @@ variable FAILED-PATH-U
 : CREATE-ATOMIC-THROW ( str str -- )
    {: path:str src:str :}
    path src WRITE-TEMP {: temp:str :}
-   temp path RENAME-NOREPLACE-CAUSE {: reason:n :}
+   temp path NOREPLACE-CAUSE {: reason:n :}
    reason FS-EXISTS = if temp FS:REMOVE-FILE s" Issue already exists" FAIL then
    temp path reason ?RENAME-THROW ;
 \ FS:MAKE-DIRS, a folder refused for lack of permission named as dot names one.
@@ -1098,8 +1108,13 @@ variable PAD-COPY
    offset abs 3600 mod 60 / 2 SB-PAD SB$ ;
 : HEX-CHAR ( n -- n )
    dup 10 < if 48 + else 87 + then ;
+\ Deferred so a test can pin the random bytes.
+defer RANDOM-CELL ( -- n )
+: RANDOM-CELL-DEFAULT ( -- )
+   [: ENTROPY:RANDOM ;] is RANDOM-CELL ;
+RANDOM-CELL-DEFAULT
 : RANDOM-SUFFIX ( -- str )
-   ENTROPY:RANDOM RANDOM-ROW !
+   RANDOM-CELL RANDOM-ROW !
    SB-RESET
    4 0 ?do
       RANDOM-ROW i + c@ dup 16 / HEX-CHAR SB-APPEND-C
@@ -1944,7 +1959,7 @@ variable REOPEN-PARENT-KEEP-U
    0 begin dup size < while
       {: off:n :}
       fd FILE-BUF off + size off - >str
-      OS-FILE:WRITE {: count:n :}
+      FILE-WRITE {: count:n :}
       count 0 <= if fd temp E-FS-IO TEMP-THROW then
       off count +
    repeat drop
@@ -2035,7 +2050,7 @@ variable REOPEN-PARENT-KEEP-U
    REOPEN-DEST$ {: dest:str :}
    dest FS:SYMLINK? dest FS:FILE? or dest FS:DIR? or s" Issue already exists" ?FAIL
    REOPEN-ENSURE-DEST-PARENT
-   REOPEN-SOURCE$ REOPEN-DEST$ RENAME-NOREPLACE-CAUSE
+   REOPEN-SOURCE$ REOPEN-DEST$ NOREPLACE-CAUSE
    dup 0<> if
       REOPEN-CLEAN-NEW-PARENTS
       dup FS-EXISTS = over FS-DIR-NOT-EMPTY = or s" Issue already exists" ?FAIL
@@ -2632,7 +2647,7 @@ variable SLUG-PATH-U
       then
    loop ;
 : SLUG-RENAME-NOREPLACE-THROW ( str str -- )
-   RENAME-NOREPLACE-CAUSE
+   NOREPLACE-CAUSE
    dup FS-EXISTS = if drop E-SLUG-COLLISION throw then
    dup FS-DIR-NOT-EMPTY = if drop E-SLUG-COLLISION throw then
    dup FS-ACCESS-DENIED = if drop E-ISSUE-PERMISSION throw then
@@ -4026,5 +4041,3 @@ public
 : MAIN ( -- ) [: DISPATCH ;] REPORTING ;
 
 ;package
-
-: MAIN ( -- ) DOT-READ:MAIN ;

@@ -42,13 +42,14 @@
 \ of stdout's first line after a marker, the new id in slugify's `old -> new`
 \ line: `s" archive -> " s" A" SAVE-AFTER`.
 \
-\ RUN-LIMITED runs dot as RUN does under tests/limit.f, which lets it write no
-\ byte to any file. RUN-PROBE runs dot as RUN does with tests/probe.c, which
-\ the run compiles with `cc` into its root, preloaded: `s" slugify"
-\ s" .dots/new.md" s" .dots/old.md" RUN-PROBE` fails dot's no-replace rename
-\ to a destination ending `.dots/new.md` with EACCES once `.dots/old.md`, a
-\ path from the store, has moved. RUN-PINNED runs dot as RUN does with the
-\ probe preloaded and its random bytes pinned, so add's id ends `-5eed1d00`.
+\ RUN-PROBE, RUN-PINNED and RUN-LIMITED run dot as RUN does, but as
+\ tests/probe.f, which START builds once per suite run from dot's source and
+\ which rebinds dot's seams as the DOTS_PROBE_* variables they set say. `s" slugify" s" .dots/new.md"
+\ s" .dots/old.md" RUN-PROBE` fails dot's no-replace rename to a destination
+\ ending `.dots/new.md` with EACCES once `.dots/old.md`, a path from the
+\ store, has moved. RUN-PINNED pins the random bytes, so add's id ends
+\ `-5eed1d00`. RUN-LIMITED fails every write dot makes to a file, while its
+\ stdout and stderr still work.
 \ RUN-NO-GIT runs dot as RUN does with PATH the empty directory `no-git`
 \ beside `.dots`, so dot finds no git.
 \ GIT runs git in the store as RUN runs dot, so RC=, OUT= and ERR= check git's
@@ -97,11 +98,6 @@ $1FF constant PERMISSIONS               \ a mode's rwxrwxrwx bits
 
 create DOT-BUF PATH-CAP allot        \ bin/dot, absolute
 variable DOT-U
-create LIMIT-BUF PATH-CAP allot      \ tests/limit.f, absolute
-variable LIMIT-U
-create PROBE-BUF PATH-CAP allot      \ the library cc builds from tests/probe.c
-variable PROBE-U
-create CC-BUF PATH-CAP allot         \ cc, resolved on PATH
 create GIT-BUF PATH-CAP allot        \ git, resolved on PATH
 create STORE-BUF PATH-CAP allot      \ the current case's store
 variable STORE-U
@@ -110,6 +106,9 @@ variable FILE-U
 create REPO-BUF PATH-CAP allot       \ a path inside the repository
 variable REPO-U
 create HB-BUF PATH-CAP allot         \ the installed hb, absolute
+create PROBE-BUF PATH-CAP allot      \ the probe START builds, absolute
+variable PROBE-U
+create ROOT-BUF PATH-CAP allot       \ a path inside the suite's root
 create WALK-BUF PATH-CAP allot       \ the entry TREE$ visits
 variable WALK-U
 variable REL-AT                         \ where WALK-BUF's store-relative path starts
@@ -426,13 +425,13 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
 : CLOSE ( n -- )
    FS:CLOSE-FD 0<> if E-FS-IO throw then ;
 
-\ A request for the prepared program, argv and environment in the store, with
-\ stdin in, stdout out (closed when out is -1) and stderr err.
-: LAUNCH-REQUEST ( ^u8 ^^u8 ^^u8 n n n -- PROCESS:request )
-   {: pathz argv envp in:n out:n err:n :}
+\ A request for the prepared program, argv and environment in the directory,
+\ with stdin in, stdout out (closed when out is -1) and stderr err.
+: LAUNCH-REQUEST ( ^u8 ^^u8 ^^u8 n n n str -- PROCESS:request )
+   {: pathz argv envp in:n out:n err:n dir:str :}
    pathz dup ZLEN >str PROCESS:NEW PROCESS:HERMETIC
    argv PROCESS:ARGV-ROWS envp PROCESS:ENV-ROWS
-   STORE$ PROCESS:CWD
+   dir PROCESS:CWD
    0 >FD in >FD PROCESS:FD
    out 0 >= if 1 >FD out >FD PROCESS:FD else 1 >FD PROCESS:CLOSED then
    2 >FD err >FD PROCESS:FD ;
@@ -446,7 +445,7 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
    s" TZ" s" UTC" PROC-ENV+
    OPEN-NULL {: in:n :}
    s" err" OPEN-OUT {: err:n :}
-   [: prog PROC-ARGV-PREPARE PROC-ENV-PREPARE in out err
+   [: prog PROC-ARGV-PREPARE PROC-ENV-PREPARE in out err STORE$
       LAUNCH-REQUEST PROCESS:SPAWN ;]
    [: PROC-ARGV-ENV-RESET ;] finally {: pid:pid :}
    in CLOSE err CLOSE
@@ -462,6 +461,45 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
    PROC-ARGV-ENV-RESET
    ARGV+
    DOT-BUF DOT-U @ >str ;
+
+\ The path without its last component.
+: PARENT$ ( str -- str ) {: p:str :}
+   p STR:data p STR:len p FS:BASENAME STR:len - 1- >str ;
+
+\ A path inside the suite's root; the next call reuses the buffer.
+: ROOT$ ( str -- str )
+   ROOT-BUF GT-PATH ROOT-BUF swap >str ;
+
+\ Build tests/probe.f into `probe` in the suite's root as build.sh builds
+\ bin/dot: from the Habu root, two folders above this hb's path, which the
+\ kernel reports with its links resolved, with HABU_OUT and TMPDIR under the
+\ suite's root. The build's stdout goes to `probe-log` there and its stderr to
+\ this run's; a failed build ends the run with its status.
+: BUILD-PROBE ( -- )
+   s" probe" PROBE-BUF GT-PATH PROBE-U !
+   ENGINE-ID:OWN-PATH {: hb:str :}
+   PROC-ARGV-ENV-RESET
+   s" --load" PROC-ARGV+
+   s" tools/hb-build.f" PROC-ARGV+
+   s" --" PROC-ARGV+
+   s" tests/probe.f" REPO$ PROC-ARGV+
+   s" -o" PROC-ARGV+
+   PROBE-BUF PROBE-U @ >str PROC-ARGV+
+   s" PATH" ENV-COPY
+   s" HOME" ENV-COPY
+   s" probe-out" ROOT$ FS:MAKE-DIRS
+   s" HABU_OUT" s" probe-out" ROOT$ PROC-ENV+
+   s" probe-tmp" ROOT$ FS:MAKE-DIRS
+   s" TMPDIR" s" probe-tmp" ROOT$ PROC-ENV+
+   OPEN-NULL {: in:n :}
+   s" probe-log" ROOT$ s" " FS:WRITE-ALL
+   s" probe-log" ROOT$ FS:OPEN-APPEND-FD {: out:n :}
+   [: hb PROC-ARGV-PREPARE PROC-ENV-PREPARE in out 2 hb PARENT$ PARENT$
+      LAUNCH-REQUEST PROCESS:SPAWN ;]
+   [: PROC-ARGV-ENV-RESET ;] finally {: pid:pid :}
+   in CLOSE out CLOSE
+   pid PROCESS:WAIT PROCESS:STATUS>RC RC>N {: rc:n :}
+   rc 0<> if s" tests/run.f: the probe did not build" rc die then ;
 
 \ `<section>/<case>`, the name PASS and FAIL lines give.
 : CASE$ ( -- str )
@@ -490,43 +528,12 @@ FUNCTION: SET-UMASK umask ( n -- n ) ;FUNCTION
       id STR:len k ID-U-PTR !
    then ;
 
-\ Build tests/probe.c into the run's root with cc, in the harness's environment
-\ (gcc's collect2 finds ld on PATH); the run dies without cc, since no other
-\ suite covers what RUN-PROBE and RUN-PINNED do.
-: BUILD-PROBE ( -- )
-   s" cc" CC-BUF FIND-EXECUTABLE MATCH option
-      none OF s" tests/run.f: no cc on PATH to build tests/probe.c" 2 die ENDOF
-      some OF ENDOF
-   ;MATCH {: ccu:n :}
-   GT-ROOT HB-TARGET-MACOS? if s" probe.dylib" else s" probe.so" then
-   PROBE-BUF PROBE-U JOIN!
-   SOURCE-ROOT:CURRENT$ s" probe.c" REPO-BUF REPO-U JOIN!
-   PROC-ARGV-RESET
-   HB-TARGET-MACOS? if
-      s" -dynamiclib" PROC-ARGV+
-   else
-      s" -shared" PROC-ARGV+  s" -fPIC" PROC-ARGV+
-   then
-   s" -o" PROC-ARGV+
-   PROBE-BUF PROBE-U @ >str PROC-ARGV+
-   REPO-BUF REPO-U @ >str PROC-ARGV+
-   HB-TARGET-MACOS? 0= if s" -ldl" PROC-ARGV+ then
-   PROC-ENV-INHERIT-MISSING
-   CC-BUF ccu >str -1 >FD -1 >FD -1 >FD PROC-RUN-ARGV-ENV-IO-RC MATCH result
-      ok OF drop ENDOF
-      err OF drop s" tests/run.f: cc failed to build tests/probe.c" 2 die ENDOF
-   ;MATCH ;
-
-\ Preload the probe into the next LAUNCH.
-: PRELOAD ( -- )
-   HB-TARGET-MACOS? if s" DYLD_INSERT_LIBRARIES" else s" LD_PRELOAD" then
-   PROBE-BUF PROBE-U @ >str PROC-ENV+ ;
-
 public
 
 \ ---- the run --------------------------------------------------------------------
 
-\ The root under $HB_TMP or $TMPDIR and bin/dot from the script's argument.
+\ The root under $HB_TMP or $TMPDIR, bin/dot from the script's argument and
+\ the probe, built.
 : START ( -- )
    SCRIPT-ARGC 1 <> if s" usage: hb --load tests/run.f -- bin/dot" 2 die then
    s" dots" GT-START
@@ -537,8 +544,6 @@ public
       SOURCE-ROOT:CWD$ a DOT-BUF DOT-U JOIN!
    then
    DOT-BUF DOT-U @ >str FS:FILE? 0= if s" tests/run.f: no dot binary at the argument" 2 die then
-   SOURCE-ROOT:CURRENT$ s" limit.f" LIMIT-BUF LIMIT-U JOIN!
-   LIMIT-BUF LIMIT-U @ >str FS:FILE? 0= if s" tests/run.f: no tests/limit.f beside it" 2 die then
    BUILD-PROBE
    UMASK SET-UMASK drop
    TEXT 256 BUF:N>BLEN BUF:INIT
@@ -662,31 +667,30 @@ PATH-CAP 511 - 256 / constant MID-N     \ the deep path's 255-byte folders below
 : RUN ( str -- )
    SPAWN WAIT ;
 
-\ RUN under tests/limit.f, run by this hb.
-: RUN-LIMITED ( str -- )
+\ Make the probe's argv the |-separated arguments; answers the probe START
+\ built for LAUNCH.
+: PROBE-ARGV ( str -- str )
    PROC-ARGV-ENV-RESET
-   s" --load" PROC-ARGV+
-   LIMIT-BUF LIMIT-U @ >str PROC-ARGV+
-   s" --" PROC-ARGV+
-   DOT-BUF DOT-U @ >str PROC-ARGV+
    ARGV+
-   ENGINE-ID:OWN-PATH s" out" OPEN-OUT LAUNCH WAIT ;
+   PROBE-BUF PROBE-U @ >str ;
 
-\ RUN with tests/probe.c preloaded: dot's no-replace rename to a destination
-\ ending with dst fails with EACCES once the path `moved`, from the store, has
-\ moved.
+\ RUN with every write dot makes to a file failing.
+: RUN-LIMITED ( str -- )
+   PROBE-ARGV {: prog:str :}
+   s" DOTS_PROBE_WRITE" s" 1" PROC-ENV+
+   prog s" out" OPEN-OUT LAUNCH WAIT ;
+
+\ RUN with dot's no-replace rename to a destination ending with dst failing
+\ with EACCES once the path `moved`, from the store, has moved.
 : RUN-PROBE ( str str str -- ) {: a:str dst:str moved:str :}
-   a DOT-ARGV {: prog:str :}
-   PRELOAD
+   a PROBE-ARGV {: prog:str :}
    s" DOTS_PROBE_RENAME" dst PROC-ENV+
    s" DOTS_PROBE_MOVED" moved PROC-ENV+
    prog s" out" OPEN-OUT LAUNCH WAIT ;
 
-\ RUN with tests/probe.c preloaded and the random bytes pinned: add's id ends
-\ `-5eed1d00`.
+\ RUN with the random bytes pinned: add's id ends `-5eed1d00`.
 : RUN-PINNED ( str -- )
-   DOT-ARGV {: prog:str :}
-   PRELOAD
+   PROBE-ARGV {: prog:str :}
    s" DOTS_PROBE_RANDOM" s" 5eed1d00" PROC-ENV+
    prog s" out" OPEN-OUT LAUNCH WAIT ;
 
