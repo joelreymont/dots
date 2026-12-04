@@ -18,6 +18,8 @@ require src/lib/string-option.f
 require src/lib/decimal.f
 require src/lib/utf8-scalar.f
 require src/lib/fmt.f
+require src/lib/date.f
+require src/lib/date-zone.f
 require src/lib/adt/result.f
 require abbrev.f
 require io.f
@@ -1050,11 +1052,7 @@ variable WRITE-SRC-U
    code 0<> if code REPORT-FAILURE then ;
 
 \ Times are local; a new id ends in a secure 32-bit random suffix.
-PROCESS-SYMBOLS
-FUNCTION: GETTIME-CALL gettimeofday ( ^u8 addr -- i32 ) ;FUNCTION
-FUNCTION: LOCALTIME-CALL localtime_r ( ^u8 ^u8 -- ^u8 ) ;FUNCTION
-create TIMEVAL 16 allot
-create CALENDAR 64 allot
+DATE:TIME-LEN BUFFER: STAMP-ROW
 create RANDOM-ROW CELL allot
 create CWD-ROW 4096 allot
 create SLUG-ROW 32 allot
@@ -1070,11 +1068,6 @@ variable CONFIG-U
 variable PREFIX-STORED                  \ 1: the config holds the prefix
 variable PAD-COPY
 
-: WORD32@ ( ^u8 -- n )
-   {: a:^ :}
-   a c@ a 1+ c@ 256 * + a 2 + c@ 65536 * +
-   a 3 + c@ 16777216 * + ;
-: CELL64@ ( ^u8 -- n ) CELL-VIEW @ ;
 : SB-PAD ( n n -- )
    {: value:n width:n :}
    value 0 < if value FMT:SB-INT exit then
@@ -1084,21 +1077,21 @@ variable PAD-COPY
       PAD-COPY @ 10 / PAD-COPY !
    loop
    value FMT:SB-U ;
+\ Epoch seconds as the host zone's local time, counted as if UTC.
+: LOCAL-SECONDS ( n -- n )
+   {: t:n :}
+   [: [: DATE:HOST-ZONE t swap DATE:EPOCH>LOCAL ;] ARENA:WITH ;]
+   catch
+   {: code:n :}
+   code 0<> if s" Failed to read local time" FAIL then ;
 : TIMESTAMP$ ( -- str )
-   TIMEVAL 0 GETTIME-CALL 0<> s" Invalid system time" ?FAIL
-   TIMEVAL CALENDAR LOCALTIME-CALL NULL-PTR = s" Failed to read local time" ?FAIL
-   CALENDAR 20 + WORD32@ 1900 + {: year:n :}
-   CALENDAR 16 + WORD32@ 1+ {: month:n :}
-   CALENDAR 12 + WORD32@ {: day:n :}
-   CALENDAR 8 + WORD32@ {: hour:n :}
-   CALENDAR 4 + WORD32@ {: minute:n :}
-   CALENDAR WORD32@ {: second:n :}
-   TIMEVAL 8 + CELL64@ {: micro:n :}
-   CALENDAR 40 + CELL64@ {: offset:n :}
-   SB-RESET
-   year 4 SB-PAD 45 SB-APPEND-C month 2 SB-PAD 45 SB-APPEND-C day 2 SB-PAD
-   84 SB-APPEND-C hour 2 SB-PAD 58 SB-APPEND-C minute 2 SB-PAD 58 SB-APPEND-C
-   second 2 SB-PAD 46 SB-APPEND-C micro 6 SB-PAD
+   epoch-ns {: ns:n :}
+   ns 1000000000 / {: t:n :}
+   t LOCAL-SECONDS {: local:n :}
+   local t - {: offset:n :}
+   local STAMP-ROW DATE:TIME-LEN DATE:FORMAT-EPOCH-UTC drop
+   SB-RESET STAMP-ROW DATE:TIME-LEN 1- >str SB-APPEND
+   46 SB-APPEND-C ns 1000000000 mod 1000 / 6 SB-PAD
    offset 0 < if 45 else 43 then SB-APPEND-C
    offset abs 3600 / 2 SB-PAD 58 SB-APPEND-C
    offset abs 3600 mod 60 / 2 SB-PAD SB$ ;
