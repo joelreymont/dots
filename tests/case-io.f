@@ -103,10 +103,12 @@ d .dots/archive
 ;
 s" closed-stdout-silent" ' CLOSED-STDOUT-SILENT DOT-CASE
 
+\ Habu opens /dev/null on a closed standard descriptor before MAIN, so that a
+\ file opened later never receives what the program prints.
 : CLOSED-STDOUT-HELP ( -- )
    s" help" RUN-CLOSED
-   1 RC=
-   WRITE-FAILED ERR=
+   0 RC=
+   s" " ERR=
    s" d .dots
 d .dots/archive
 " TREE=
@@ -192,7 +194,7 @@ s" alternating-updates" ' ALTERNATING-UPDATES DOT-CASE
    loop
    WRITERS 0 ?do
       i REAPED
-      i [char] A + LETTER c!
+      i [char] A + >U8 LETTER c!
       LETTER 1 >str SAVE-ID
       WANT BUF:CLEAR s" <" W+ LETTER 1 >str W+ s\" >\n" W+
       W$ OUT=

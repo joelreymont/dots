@@ -410,8 +410,8 @@ HB-TARGET-WINDOWS? [if]
 
 \ The parent's value of the variable; the run dies when the parent lacks it.
 : ENV-COPY ( str -- ) {: a:str :}
-   a GETENV {: v:str :}
-   v STR:data NULL-PTR = if
+   a GETENV {: v:str found:bool :}
+   found 0= if
       SB-RESET s" tests: the environment lacks " SB-APPEND a SB-APPEND SB$ 2 die
    then
    a v PROC-ENV+ ;
@@ -446,7 +446,7 @@ HB-TARGET-WINDOWS? [if]
 : LAUNCH-REQUEST ( ^u8 ^^u8 ^^u8 n n n str -- PROCESS:request )
    {: pathz argv envp in:n out:n err:n dir:str :}
    pathz dup ZLEN >str PROCESS:NEW PROCESS:HERMETIC
-   argv PROCESS:ARGV-ROWS envp PROCESS:ENV-ROWS
+   argv PROCESS:ARGV envp PROCESS:ENVP
    dir PROCESS:CWD
    0 >FD in >FD PROCESS:FD
    out 0 >= if 1 >FD out >FD PROCESS:FD else 1 >FD PROCESS:CLOSED then
@@ -616,7 +616,7 @@ $80 constant OWNER-W                    \ -w-------
    s" /remove:d" PROC-ARGV+ s" *S-1-1-0" PROC-ARGV+ ;
 : ICACLS ( -- )
    s" SystemRoot" ENV-COPY
-   SB-RESET s" SystemRoot" GETENV SB-APPEND s" \System32\icacls.exe" SB-APPEND
+   SB-RESET s" SystemRoot" GETENV drop SB-APPEND s" \System32\icacls.exe" SB-APPEND
    SB$ ICACLS-BUF PATH-CAP >str ICACLS-U COPY!
    ICACLS-BUF ICACLS-U @ >str
    ICACLS-OUT ICACLS-CAP >LEN ICACLS-ERR ICACLS-CAP >LEN RUN-MS >MS

@@ -29,13 +29,13 @@ MAIN-PATH$ required
 package DOT-READ
 
 : PROBE-SET? ( str -- bool )
-   GETENV STR:data NULL-PTR = 0= ;
+   GETENV swap drop ;
 
 \ ---- the rename ------------------------------------------------------------------
 
 : RENAME-FAULT? ( str -- bool ) {: dst:str :}
-   s" DOTS_PROBE_MOVED" GETENV {: moved:str :}
-   dst s" DOTS_PROBE_RENAME" GETENV STR:ENDS-WITH?
+   s" DOTS_PROBE_MOVED" GETENV drop {: moved:str :}
+   dst s" DOTS_PROBE_RENAME" GETENV drop STR:ENDS-WITH?
    moved FS:EXISTS? 0= and ;
 : PROBE-NOREPLACE ( str str -- n ) {: src:str dst:str :}
    dst RENAME-FAULT? if FS-ACCESS-DENIED exit then
@@ -63,8 +63,8 @@ create PINNED CELL allot
       hex STR:data i + c@ HEX-VALUE 0< if BAD-HEX then
    loop ;
 \ The byte the hex digits spell at the pair.
-: HEX-BYTE ( ^u8 -- n ) {: p:^ :}
-   p c@ HEX-VALUE 16 * p 1+ c@ HEX-VALUE + ;
+: HEX-BYTE ( ^u8 -- u8 ) {: p:^ :}
+   p c@ HEX-VALUE 16 * p 1+ c@ HEX-VALUE + >U8 ;
 : PIN ( str -- ) {: hex:str :}
    hex CHECK-HEX
    hex STR:len 2 / {: bytes:n :}
@@ -74,7 +74,7 @@ create PINNED CELL allot
 : PINNED-CELL ( -- n ) PINNED @ ;
 : BIND-RANDOM ( -- )
    s" DOTS_PROBE_RANDOM" PROBE-SET? 0= if exit then
-   s" DOTS_PROBE_RANDOM" GETENV PIN
+   s" DOTS_PROBE_RANDOM" GETENV drop PIN
    [: PINNED-CELL ;] is RANDOM-CELL ;
 
 \ ---- the file writes -------------------------------------------------------------

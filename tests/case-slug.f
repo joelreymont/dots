@@ -852,7 +852,7 @@ f .dots/old-12345678.md
 \ The archived dependent cannot be rewritten.
 : UNWRITABLE-ARCHIVE ( -- )
    PUT-DEPENDENT
-   s" archive" READ-ONLY MODE
+   s" archive" DOT-T:READ-ONLY MODE
    s" slugify" RUN
    s" archive" WRITABLE MODE
    DEPENDENT-KEPT

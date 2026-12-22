@@ -44,7 +44,7 @@ GEN-TREE 4096 BUF:N>BLEN BUF:INIT
 
 \ The low w decimal digits of v, zero-padded.
 : GEN-DIGITS ( n n ^a -- ) {: v:n w:n b:^ :}
-   v w 0 ?do 10 /mod swap [char] 0 + DIG-BUF w i - 1- + c! loop drop
+   v w 0 ?do 10 /mod swap [char] 0 + >U8 DIG-BUF w i - 1- + c! loop drop
    DIG-BUF w >str b GEN+ ;
 
 \ `2026-01-01T00:MM:SSZ`, k seconds into the year.

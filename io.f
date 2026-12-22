@@ -24,7 +24,7 @@ public
       written 0 <= if WRITE-FAIL then
       at written +
    repeat drop ;
-: PRINT-BYTE ( n -- ) CHAR-BUF c! CHAR-BUF 1 >str PRINT ;
+: PRINT-BYTE ( u8 -- ) CHAR-BUF c! CHAR-BUF 1 >str PRINT ;
 : NL ( -- ) 10 PRINT-BYTE ;
 : PRINTLN ( str -- ) PRINT NL ;
 : INT ( n -- ) SB-RESET FMT:SB-INT SB$ PRINT ;

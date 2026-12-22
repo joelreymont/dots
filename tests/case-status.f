@@ -1395,7 +1395,7 @@ s" on-active-symlink" ' ON-ACTIVE-SYMLINK DOT-CASE
 
 : OFF-READ-ONLY-FOLDER ( -- )
    s" p/p.md" s" Parent" s" open" 2 PUT-ISSUE
-   s" p" READ-ONLY MODE
+   s" p" DOT-T:READ-ONLY MODE
    s" off|p" RUN
    s" p" WRITABLE MODE
    1 RC=
@@ -1418,7 +1418,7 @@ s" off-read-only-folder" ' OFF-READ-ONLY-FOLDER DOT-CASE
 
 : ON-READ-ONLY-FOLDER ( -- )
    s" archive/p/p.md" s" Parent" s" closed" 2 PUT-ISSUE
-   s" archive/p" READ-ONLY MODE
+   s" archive/p" DOT-T:READ-ONLY MODE
    s" on|p" RUN
    s" archive/p" WRITABLE MODE
    1 RC=
@@ -1443,7 +1443,7 @@ s" on-read-only-folder" ' ON-READ-ONLY-FOLDER DOT-CASE
 \ failed move removes it again.
 : ON-NESTED-READ-ONLY ( -- )
    s" archive/c/p/p.md" s" Parent" s" closed" 2 PUT-ISSUE
-   s" archive/c/p" READ-ONLY MODE
+   s" archive/c/p" DOT-T:READ-ONLY MODE
    s" on|p" RUN
    s" archive/c/p" WRITABLE MODE
    1 RC=
@@ -1472,7 +1472,7 @@ s" on-nested-read-only" ' ON-NESTED-READ-ONLY DOT-CASE
    s" p/c/c.md" s" C" s" closed" 2 PUT-ISSUE
    s" p/c/g/g.md" s" G" s" closed" 2 PUT-ISSUE
    s" p/c/g/l.md" s" L" s" closed" 2 PUT-ISSUE
-   s" p/c" READ-ONLY MODE
+   s" p/c" DOT-T:READ-ONLY MODE
    s" on|l" RUN
    s" p/c" WRITABLE MODE
    1 RC=

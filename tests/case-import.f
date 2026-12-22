@@ -541,7 +541,7 @@ s" parent-path-is-symlink" ' PARENT-PATH-IS-SYMLINK DOT-CASE
 : PARENT-FOLDER-FAILS ( -- )
    s" x/x.md" s" X" s" open" 1 PUT-ISSUE
    s" x/p.md" s" P" s" open" 1 PUT-ISSUE
-   s" x" READ-ONLY MODE
+   s" x" DOT-T:READ-ONLY MODE
    s\" {\"id\":\"b\",\"title\":\"B\",\"status\":\"open\",\"priority\":1,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\",\"dependencies\":[{\"depends_on_id\":\"q\",\"type\":\"parent-child\"}]}
 {\"id\":\"a\",\"title\":\"A\",\"status\":\"open\",\"priority\":1,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\",\"dependencies\":[{\"depends_on_id\":\"p\",\"type\":\"parent-child\"}]}
 " JSONL

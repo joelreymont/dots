@@ -214,7 +214,7 @@ variable ID-BUCKETS
    dup 0 = if drop s" open" exit then
    dup 1 = if drop s" active" exit then
    drop s" done" ;
-: STATUS>CHAR ( n -- n )
+: STATUS>CHAR ( n -- u8 )
    dup 0 = if drop 111 exit then
    dup 1 = if drop 62 exit then
    drop 120 ;
@@ -246,7 +246,7 @@ variable ID-BUCKETS
          val -1 = if
             92 src DECODE-U @ + c! 1 DECODE-U +!
             esc src DECODE-U @ + c! 1 DECODE-U +!
-         else val src DECODE-U @ + c! 1 DECODE-U +! then
+         else val >U8 src DECODE-U @ + c! 1 DECODE-U +! then
          at 2 +
       else
          src at + c@ src DECODE-U @ + c! 1 DECODE-U +!
@@ -431,8 +431,8 @@ variable ID-BUCKETS
 : GATHER-SCAN-NAME ( str -- )
    {: a:str :}
    SCAN-NAMES-U @ a STR:len + 2 + SCAN-NAMES-RESERVE
-   a STR:len 256 mod SCAN-NAMES-U @ SCAN-NAMES c!
-   a STR:len 256 / SCAN-NAMES-U @ 1+ SCAN-NAMES c!
+   a STR:len 256 mod >U8 SCAN-NAMES-U @ SCAN-NAMES c!
+   a STR:len 256 / >U8 SCAN-NAMES-U @ 1+ SCAN-NAMES c!
    a STR:data SCAN-NAMES-U @ 2 + SCAN-NAMES a STR:len BYTE-COPY
    SCAN-NAMES-U @ a STR:len 2 + + SCAN-NAMES-U ! ;
 : SCANNED-NAME ( n -- str n )
@@ -796,7 +796,7 @@ variable OUT-U
    OUT-U @ a STR:len + 1+ OUT-BUF-RESERVE
    a STR:data OUT-U @ OUT-BUF a STR:len BYTE-COPY
    OUT-U @ a STR:len + OUT-U ! ;
-: OUT-CHAR ( n -- )
+: OUT-CHAR ( u8 -- )
    OUT-U @ 2 + OUT-BUF-RESERVE
    OUT-U @ OUT-BUF c!
    1 OUT-U +! ;
@@ -1266,8 +1266,8 @@ variable PB-U
    {: a:str :}
    PB-U @ a STR:len + PATH-CAP > s" I/O error" ?FAIL
    a STR:data PB PB-U @ + a STR:len BYTE-COPY a STR:len PB-U +! ;
-: PB-APPEND-C ( n -- )
-   {: c:n :}
+: PB-APPEND-C ( u8 -- )
+   {: c:u8 :}
    PB-U @ 1+ PATH-CAP > s" I/O error" ?FAIL
    c PB PB-U @ + c! 1 PB-U +! ;
 PTR-VARIABLE TITLE-A
@@ -2904,13 +2904,13 @@ variable JSONL-DEP-SEEN
    {: key:str :}
    JSONL-START key JSON:READ-FIND-KEY ;
 variable JSONL-BYTE-U
-: JSONL-BYTE-VALUE ( str -- n )
+: JSONL-BYTE-VALUE ( str -- u8 )
    DECIMAL:EXACT MATCH option
       none OF E-JSON-READ-MALFORMED throw ENDOF
       some OF ENDOF
    ;MATCH
-   dup 0 < over 255 > or if E-JSON-READ-MALFORMED throw then ;
-: JSONL-BYTE-ELEM ( JSON:reader -- JSON:reader n )
+   dup 0 < over 255 > or if E-JSON-READ-MALFORMED throw then >U8 ;
+: JSONL-BYTE-ELEM ( JSON:reader -- JSON:reader u8 )
    JSON:READ-TOKEN {: kind:n :}
    kind JSON:T-STR = if
       JSONL-DECODED JSON:READ-STR JSONL-BYTE-VALUE exit

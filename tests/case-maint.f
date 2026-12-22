@@ -325,7 +325,7 @@ s" rm-later-missing" ' RM-LATER-MISSING DOT-CASE
 
 : RM-READ-ONLY ( -- )
    s" a.md" s" A" s" open" 2 PUT-ISSUE
-   s" ." READ-ONLY MODE
+   s" ." DOT-T:READ-ONLY MODE
    s" rm|a" RUN
    s" ." WRITABLE MODE
    1 RC=
@@ -347,7 +347,7 @@ s" rm-read-only" ' RM-READ-ONLY DOT-CASE
 
 : UPDATE-READ-ONLY ( -- )
    s" a.md" s" A" s" open" 2 PUT-ISSUE
-   s" ." READ-ONLY MODE
+   s" ." DOT-T:READ-ONLY MODE
    s" update|a|--status|done" RUN
    s" ." WRITABLE MODE
    1 RC=
@@ -428,7 +428,7 @@ s" purge-deep" ' PURGE-DEEP DOT-CASE
 \ stays, empty.
 : PURGE-READ-ONLY ( -- )
    s" archive/a.md" s" A" s" closed" 2 PUT-ISSUE
-   s" ." READ-ONLY MODE
+   s" ." DOT-T:READ-ONLY MODE
    s" purge" RUN
    s" ." WRITABLE MODE
    1 RC=
@@ -1174,7 +1174,7 @@ s" fix-commit-per-folder" ' FIX-COMMIT-PER-FOLDER DOT-CASE
 
 : FIX-READ-ONLY ( -- )
    s" orphan/x.md" s" X" s" open" 2 PUT-ISSUE
-   s" ." READ-ONLY MODE
+   s" ." DOT-T:READ-ONLY MODE
    s" fix" RUN
    s" ." WRITABLE MODE
    1 RC=
