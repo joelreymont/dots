@@ -323,6 +323,36 @@ d .dots/archive
 ;
 s" rm-later-missing" ' RM-LATER-MISSING DOT-CASE
 
+\ A malformed file whose blocks name a.
+: PUT-BENT ( -- )
+   s" bent.md" s\" ---\r\ntitle: Bent\r\nstatus: open\r\npriority: 2\r\ncreated-at: 2026-01-01T00:00:00Z\r\nblocks:\r\n  - a\r\n---\r\n" PUT ;
+
+\ rm names the malformed file it leaves, whose blocks it cannot update, but
+\ not the malformed task it removes.
+: RM-BESIDE-MALFORMED ( -- )
+   s" a.md" s" A" s" open" 2 PUT-ISSUE
+   s" x.md" s" X" s" mystery" 2 PUT-ISSUE
+   PUT-BENT
+   s" rm|x|a" RUN
+   0 RC=
+   s" " OUT=
+   s\" .dots/bent.md: Invalid issue frontmatter\n" ERR=
+   s\" d .dots\nd .dots/archive\nf .dots/bent.md\n  ---\r\n  title: Bent\r\n  status: open\r\n  priority: 2\r\n  created-at: 2026-01-01T00:00:00Z\r\n  blocks:\r\n    - a\r\n  ---\r\n.\n" TREE=
+;
+s" rm-beside-malformed" ' RM-BESIDE-MALFORMED DOT-CASE
+
+\ A later operand's failure does not keep the file from being named.
+: RM-MALFORMED-LATER-MISSING ( -- )
+   s" a.md" s" A" s" open" 2 PUT-ISSUE
+   PUT-BENT
+   s" rm|a|absent" RUN
+   1 RC=
+   s" " OUT=
+   s\" .dots/bent.md: Invalid issue frontmatter\nIssue not found: absent\n" ERR=
+   s\" d .dots\nd .dots/archive\nf .dots/bent.md\n  ---\r\n  title: Bent\r\n  status: open\r\n  priority: 2\r\n  created-at: 2026-01-01T00:00:00Z\r\n  blocks:\r\n    - a\r\n  ---\r\n.\n" TREE=
+;
+s" rm-malformed-later-missing" ' RM-MALFORMED-LATER-MISSING DOT-CASE
+
 : RM-READ-ONLY ( -- )
    s" a.md" s" A" s" open" 2 PUT-ISSUE
    s" ." DOT-T:READ-ONLY MODE

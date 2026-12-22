@@ -599,15 +599,37 @@ variable ID-BUCKETS
    ISSUE-N @ 0 ?do i i ORDER ! loop
    1 begin dup ISSUE-N @ < while dup less MERGE-PASS 2 * repeat drop ;
 
+\ What is wrong with a file, from the nonzero F-ERROR it was read with.
+: ERROR$ ( n -- str )
+   2 = if s" Invalid issue status" else s" Invalid issue frontmatter" then ;
+\ A warning to stderr; one that cannot be written is lost.
+: STDERR-WRITE ( str -- ) FD:STDERR swap FD:TRY-WRITE-FULL drop ;
+\ One line to stderr, in ORDER, for each malformed file still in the store: a
+\ command that passes over such files names them. An rm empties the path of
+\ each record it removes.
+: WARN-MALFORMED ( -- )
+   ISSUE-N @ 0 ?do
+      i ORDER @ {: idx:n :}
+      idx F-ERROR REC-CELL @ {: code:n :}
+      idx F-PATH FIELD$ {: path:str :}
+      code 0<> path STR:len 0<> and if
+         path STDERR-WRITE s" : " STDERR-WRITE
+         code ERROR$ STDERR-WRITE s\" \n" STDERR-WRITE
+      then
+   loop ;
+
+\ Whether a blocker is still open. One whose file is malformed counts as
+\ open, since nothing shows it closed.
 : BLOCKED? ( n -- bool )
    F-BLOCKS FIELD$ {: a:str :}
    0 begin dup a STR:len < while
       {: at:n :}
       a at NEXT-LINE drop {: block:str next:n :}
       ISSUE-N @ 0 ?do
-         i F-ARCHIVED REC-CELL @ 0= i F-ERROR REC-CELL @ 0= and if
+         i F-ARCHIVED REC-CELL @ 0= if
             i F-ID FIELD$ block STR:= if
-               i F-STATUS REC-CELL @ 2 <> if true unloop exit then
+               i F-ERROR REC-CELL @ 0<> i F-STATUS REC-CELL @ 2 <> or
+               if true unloop exit then
             then
          then
       loop
@@ -692,7 +714,8 @@ variable ID-BUCKETS
       JSON:WRITE-ARRAY-END JSON-PRINT
    else
       ISSUE-N @ 0 ?do i ORDER @ dup SHOW-IN-LIST? if PRINT-ISSUE else drop then loop
-   then ;
+   then
+   WARN-MALFORMED ;
 
 : CONTAINS-CI? ( str str -- bool )
    {: a:str q:str :}
@@ -725,7 +748,8 @@ variable ID-BUCKETS
    ISSUE-N @ 0 ?do
       i ORDER @ {: idx:n :}
       idx F-STATUS REC-CELL @ 2 = if idx MATCHES? if idx PRINT-ISSUE then then
-   loop ;
+   loop
+   WARN-MALFORMED ;
 
 : RESOLVE ( str -- n )
    {: prefix:str :}
@@ -739,8 +763,7 @@ variable ID-BUCKETS
    MATCH-I @ -1 = s" Issue not found: " prefix ?ISSUE-ERROR
    MATCH-I @ ;
 : CHECK-ERROR ( n -- )
-   F-ERROR REC-CELL @ dup 2 = s" Invalid issue status" ?FAIL
-   0<> s" Invalid issue frontmatter" ?FAIL ;
+   F-ERROR REC-CELL @ dup 0<> swap ERROR$ ?FAIL ;
 : SHOW ( n -- )
    {: idx:n :}
    idx CHECK-ERROR
@@ -2287,7 +2310,12 @@ variable STATUS-SAVE-IDX
    script-argc 2 < s" Usage: dot rm <id> [id2 ...]" ?FAIL
    ASSERT-ARCHIVE-REAL
    true LOAD-ISSUES
-   script-argc 1 ?do i RESOLVE-ARG RM-ONE loop ;
+   \ The first operand passes over every malformed file a later one does, so
+   \ naming them here names each once, even when a later operand fails.
+   script-argc 1 ?do
+      i RESOLVE-ARG RM-ONE
+      i 1 = if ['] ISSUE-LESS? SORT-ISSUES WARN-MALFORMED then
+   loop ;
 : TREE-HELP ( -- )
    s\" Usage: dot tree [id]\n\nShow dot hierarchy.\n\nWithout arguments: shows all open root dots and their children.\nWith id: shows that specific dot's tree (including closed children).\n\nExamples:\n  dot tree                    Show all open root dots\n  dot tree my-project         Show specific dot and its children\n" DOT-IO:PRINT ;
 : STATUS-SYMBOL ( n -- str )
@@ -2436,11 +2464,10 @@ variable TREE-CAP
    script-argc 2 = if
       1 RESOLVE-ARG dup RECORD-PATH? 0= ?ARG-NOT-FOUND
       dup CHECK-ERROR
-      PRINT-TREE-ROOT exit
+      PRINT-TREE-ROOT WARN-MALFORMED exit
    then
-   ISSUE-N @ 0 ?do i ORDER @ dup TREE-ROOT? if PRINT-TREE-ROOT else drop then loop ;
-\ A warning to stderr; one that cannot be written is lost.
-: STDERR-WRITE ( str -- ) FD:STDERR swap FD:TRY-WRITE-FULL drop ;
+   ISSUE-N @ 0 ?do i ORDER @ dup TREE-ROOT? if PRINT-TREE-ROOT else drop then loop
+   WARN-MALFORMED ;
 create OLD-ID-ROW ID-MAX allot
 variable OLD-ID-U
 create NEW-ID-ROW ID-MAX allot
@@ -2783,6 +2810,7 @@ create GIT-EXEC-ROW PATH-CAP allot
    ['] ID-LESS? SORT-ISSUES
    ISSUE-N @ 0 ?do i ORDER @ SLUGIFY-ONE loop
    s" Slugified " DOT-IO:PRINT SLUG-RENAMED @ DOT-IO:INT s"  issue(s)" DOT-IO:PRINTLN
+   WARN-MALFORMED
    GIT-ADD-DOTS ;
 
 \ JSONL migration reads its file in JSONL-BLOCK-BYTES blocks and frames each

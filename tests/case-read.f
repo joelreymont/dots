@@ -750,7 +750,8 @@ s" description-bytes" ' DESCRIPTION-BYTES DOT-CASE
 
 \ ---- malformed files --------------------------------------------------------
 
-: LS-SKIPS-MALFORMED ( -- )
+\ ls passes over a malformed file and names it on stderr, in listing order.
+: LS-NAMES-MALFORMED ( -- )
    s" good.md" s" Good" s" open" 2 PUT-ISSUE
    s" plain.md" s\" not frontmatter\n" PUT
    s" mystery.md" s" Bad status" s" mystery" 2 PUT-ISSUE
@@ -760,7 +761,12 @@ s" description-bytes" ' DESCRIPTION-BYTES DOT-CASE
    s" ls" RUN
    0 RC=
    s\" [good] o Good\n" OUT=
-   s" " ERR=
+   s\" .dots/banana.md: Invalid issue frontmatter
+.dots/mystery.md: Invalid issue status
+.dots/plain.md: Invalid issue frontmatter
+.dots/untitled.md: Invalid issue frontmatter
+.dots/outside.md: Invalid issue frontmatter
+" ERR=
    s" d .dots
 d .dots/archive
 f .dots/banana.md
@@ -807,7 +813,7 @@ f .dots/untitled.md
 .
 " TREE=
 ;
-s" ls-skips-malformed" ' LS-SKIPS-MALFORMED DOT-CASE
+s" ls-names-malformed" ' LS-NAMES-MALFORMED DOT-CASE
 
 : SHOW-INVALID-STATUS ( -- )
    s" mystery.md" s" Bad status" s" mystery" 2 PUT-ISSUE
@@ -884,16 +890,81 @@ s" closing-tail" ' CLOSING-TAIL DOT-CASE
 ;
 s" closing-spaces" ' CLOSING-SPACES DOT-CASE
 
-: LS-SKIPS-CLOSING-TAIL ( -- )
+: LS-NAMES-CLOSING-TAIL ( -- )
    s" good.md" s" Good" s" open" 2 PUT-ISSUE
    s" delimiter.md" s\" ---\ntitle: Closing prefix\nstatus: open\npriority: 2\ncreated-at: 2026-01-01T00:00:00Z\n---tail\n\nBody\n" PUT
    s" ls" RUN
    0 RC=
    s\" [good] o Good\n" OUT=
-   s" " ERR=
+   s\" .dots/delimiter.md: Invalid issue frontmatter\n" ERR=
    s\" d .dots\nd .dots/archive\nf .dots/delimiter.md\n  ---\n  title: Closing prefix\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---tail\n  \n  Body\n.\nf .dots/good.md\n  ---\n  title: Good\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" TREE=
 ;
-s" ls-skips-closing-tail" ' LS-SKIPS-CLOSING-TAIL DOT-CASE
+s" ls-names-closing-tail" ' LS-NAMES-CLOSING-TAIL DOT-CASE
+
+\ A good file beside one with CRLF lines and one with an unknown status.
+: BESIDE-MALFORMED ( -- )
+   s" good.md" s" Good" s" open" 2 PUT-ISSUE
+   s" crlf.md" s\" ---\r\ntitle: Good CRLF\r\nstatus: open\r\npriority: 2\r\ncreated-at: 2026-01-01T00:00:00Z\r\n---\r\n" PUT
+   s" mystery.md" s" Good mystery" s" mystery" 2 PUT-ISSUE ;
+
+\ Status 0, the output, both malformed files named and the store untouched.
+: NAMES-MALFORMED ( str -- )
+   0 RC=
+   OUT=
+   s\" .dots/crlf.md: Invalid issue frontmatter\n.dots/mystery.md: Invalid issue status\n" ERR=
+   s\" d .dots\nd .dots/archive\nf .dots/crlf.md\n  ---\r\n  title: Good CRLF\r\n  status: open\r\n  priority: 2\r\n  created-at: 2026-01-01T00:00:00Z\r\n  ---\r\n.\nf .dots/good.md\n  ---\n  title: Good\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\nf .dots/mystery.md\n  ---\n  title: Good mystery\n  status: mystery\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" TREE= ;
+
+: LS-BESIDE-MALFORMED ( -- )
+   BESIDE-MALFORMED  s" ls" RUN
+   s\" [good] o Good\n" NAMES-MALFORMED ;
+s" ls-beside-malformed" ' LS-BESIDE-MALFORMED DOT-CASE
+
+: JSON-BESIDE-MALFORMED ( -- )
+   BESIDE-MALFORMED  s" ls|--json" RUN
+   s\" [{\"id\":\"good\",\"title\":\"Good\",\"description\":null,\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\",\"closed_at\":null,\"close_reason\":null}]\n" NAMES-MALFORMED ;
+s" json-beside-malformed" ' JSON-BESIDE-MALFORMED DOT-CASE
+
+: READY-BESIDE-MALFORMED ( -- )
+   BESIDE-MALFORMED  s" ready" RUN
+   s\" [good] o Good\n" NAMES-MALFORMED ;
+s" ready-beside-malformed" ' READY-BESIDE-MALFORMED DOT-CASE
+
+: FIND-BESIDE-MALFORMED ( -- )
+   BESIDE-MALFORMED  s" find|good" RUN
+   s\" [good] o Good\n" NAMES-MALFORMED ;
+s" find-beside-malformed" ' FIND-BESIDE-MALFORMED DOT-CASE
+
+: TREE-BESIDE-MALFORMED ( -- )
+   BESIDE-MALFORMED  s" tree" RUN
+   s\" [good] ○ Good\n" NAMES-MALFORMED ;
+s" tree-beside-malformed" ' TREE-BESIDE-MALFORMED DOT-CASE
+
+: TREE-ID-BESIDE-MALFORMED ( -- )
+   BESIDE-MALFORMED  s" tree|good" RUN
+   s\" [good] ○ Good\n" NAMES-MALFORMED ;
+s" tree-id-beside-malformed" ' TREE-ID-BESIDE-MALFORMED DOT-CASE
+
+\ A task waiting for one whose file is malformed: nothing shows that closed.
+: MALFORMED-BLOCKER ( -- )
+   s" p/p.md" s" Parent" s" open" 2 PUT-ISSUE
+   s" p/kid.md" s\" ---\ntitle: Kid\nstatus: open\npriority: 2\ncreated-at: 2026-01-01T00:00:00Z\nblocks:\n  - gate\n---\n" PUT
+   s" gate.md" s\" ---\r\ntitle: Gate\r\nstatus: done\r\npriority: 2\r\ncreated-at: 2026-01-01T00:00:00Z\r\n---\r\n" PUT ;
+
+: NAMES-GATE ( str -- )
+   0 RC=
+   OUT=
+   s\" .dots/gate.md: Invalid issue frontmatter\n" ERR=
+   s\" d .dots\nd .dots/archive\nf .dots/gate.md\n  ---\r\n  title: Gate\r\n  status: done\r\n  priority: 2\r\n  created-at: 2026-01-01T00:00:00Z\r\n  ---\r\n.\nd .dots/p\nf .dots/p/kid.md\n  ---\n  title: Kid\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  blocks:\n    - gate\n  ---\n.\nf .dots/p/p.md\n  ---\n  title: Parent\n  status: open\n  priority: 2\n  created-at: 2026-01-01T00:00:00Z\n  ---\n.\n" TREE= ;
+
+: READY-MALFORMED-BLOCKER ( -- )
+   MALFORMED-BLOCKER  s" ready" RUN
+   s\" [p] o Parent\n" NAMES-GATE ;
+s" ready-malformed-blocker" ' READY-MALFORMED-BLOCKER DOT-CASE
+
+: TREE-MALFORMED-BLOCKER ( -- )
+   MALFORMED-BLOCKER  s" tree" RUN
+   s\" [p] ○ Parent\n  └─ [kid] ○ Kid (blocked)\n" NAMES-GATE ;
+s" tree-malformed-blocker" ' TREE-MALFORMED-BLOCKER DOT-CASE
 
 \ ---- entries that are not task files -----------------------------------------
 

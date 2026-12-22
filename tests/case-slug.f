@@ -382,7 +382,11 @@ s" duplicate-id-archived" ' DUPLICATE-ID-ARCHIVED DOT-CASE
    PUT-TARGET
    s" p-target-12345678.md" s\" occupied\n" PUT
    s" slugify" RUN
-   SKIPPED-TARGET
+   0 RC=
+   s\" Slugified 0 issue(s)\n" OUT=
+   s\" Skipping old-12345678: new ID p-target-12345678 already exists
+.dots/p-target-12345678.md: Invalid issue frontmatter
+" ERR=
    s" d .dots
 d .dots/archive
 f .dots/config
@@ -402,6 +406,42 @@ f .dots/p-target-12345678.md
 " TREE=
 ;
 s" occupied-file" ' OCCUPIED-FILE DOT-CASE
+
+\ A malformed task keeps its ID and its blocks, and slugify names its file.
+: MALFORMED-TASK ( -- )
+   PUT-TARGET
+   s" bent-87654321.md" s\" ---\ntitle: Bent\nstatus: mystery\npriority: 2\ncreated-at: 2026-01-01T00:00:00Z\nblocks:\n  - old-12345678\n---\n" PUT
+   s" slugify" RUN
+   0 RC=
+   s\" old-12345678 -> p-target-12345678\nSlugified 1 issue(s)\n" OUT=
+   s\" .dots/bent-87654321.md: Invalid issue status\n" ERR=
+   s\" d .dots
+d .dots/archive
+f .dots/bent-87654321.md
+  ---
+  title: Bent
+  status: mystery
+  priority: 2
+  created-at: 2026-01-01T00:00:00Z
+  blocks:
+    - old-12345678
+  ---
+.
+f .dots/config
+  prefix=p
+.
+f .dots/p-target-12345678.md
+  ---
+  title: Target
+  status: open
+  priority: 2
+  issue-type: task
+  created-at: \"2026-01-01T00:00:00Z\"
+  ---
+.
+" TREE=
+;
+s" malformed-task" ' MALFORMED-TASK DOT-CASE
 
 : OCCUPIED-LINK ( -- )
    PUT-TARGET

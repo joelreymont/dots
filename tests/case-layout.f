@@ -1088,7 +1088,7 @@ s" tree-sibling-after-climb" ' TREE-SIBLING-AFTER-CLIMB DOT-CASE
   └─ [kid] ○ Open kid (blocked)
 [gate] ○ Gate
 " OUT=
-   s" " ERR=
+   s\" .dots/lead/broken.md: Invalid issue frontmatter\n" ERR=
    s" d .dots
 d .dots/archive
 f .dots/gate.md
@@ -1242,7 +1242,7 @@ s" tree-ties" ' TREE-TIES DOT-CASE
    s" tree" RUN
    0 RC=
    s\" [sprout] ○ Sprout\n" OUT=
-   s" " ERR=
+   s\" .dots/bent/bent.md: Invalid issue frontmatter\n" ERR=
    s" d .dots
 d .dots/archive
 d .dots/bent

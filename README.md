@@ -6,7 +6,7 @@ Fast task tracking in plain Markdown files. Dots is a single native Habu CLI;
 tasks live in `.dots/` and can be read, edited, and versioned with ordinary
 file tools. It needs no database or server at runtime.
 
-The current stripped Linux arm64 binary is **341,800 bytes** (about 334 KiB).
+The current stripped Linux arm64 binary is **342,104 bytes** (about 334 KiB).
 
 ## Install from source
 
@@ -70,8 +70,10 @@ digit hexadecimal suffix. Commands accept unique ID prefixes. A parent task
 is stored with its children in a directory, and a closed root task moves to
 `.dots/archive/`. Reopening restores archived tasks to active storage and
 reopens closed ancestors as needed. Conflicting active and archived folders
-are refused without merging. The CLI's `--help` output gives a compact command
-summary.
+are refused without merging. A command that lists tasks, removes them or
+slugifies their IDs names each malformed task file it passes over on stderr,
+and a task waiting for a malformed one stays blocked. The CLI's `--help`
+output gives a compact command summary.
 
 ## Storage
 
