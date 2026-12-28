@@ -15,7 +15,7 @@ require src/lib/heap.f
 require src/lib/ffi-abi.f
 require src/lib/process-argv.f
 require src/lib/string-option.f
-require src/lib/decimal.f
+require src/lib/number.f
 require src/lib/utf8-scalar.f
 require src/lib/fmt.f
 require src/lib/date.f
@@ -299,7 +299,7 @@ variable ID-BUCKETS
       val PARSE-STATUS dup -1 = if drop 2 VALID ! else CURRENT @ F-STATUS REC-CELL ! then exit
    then
    key s" priority" STR:= if
-      val DECIMAL:EXACT MATCH option
+      val NUMBER:EXACT MATCH option
          none OF 1 VALID ! ENDOF
          some OF CURRENT @ F-PRIORITY REC-CELL ! ENDOF
       ;MATCH exit
@@ -1425,7 +1425,7 @@ variable PARENT-IDX
    begin ARG-I @ script-argc < while
       ARG-I @ script-argv$ {: a:str :}
       a s" -p" STR:= NEXT-ARG? and if
-         TAKE-ARG dup DECIMAL:EXACT MATCH option
+         TAKE-ARG dup NUMBER:EXACT MATCH option
             none OF s" Invalid priority: " swap ISSUE-ERROR ENDOF
             some OF {: value:n :} drop value 0 max 9 min ADD-PRIORITY ! ENDOF
          ;MATCH
@@ -2933,7 +2933,7 @@ variable JSONL-DEP-SEEN
    JSONL-START key JSON:READ-FIND-KEY ;
 variable JSONL-BYTE-U
 : JSONL-BYTE-VALUE ( str -- u8 )
-   DECIMAL:EXACT MATCH option
+   NUMBER:EXACT MATCH option
       none OF E-JSON-READ-MALFORMED throw ENDOF
       some OF ENDOF
    ;MATCH
@@ -2985,7 +2985,7 @@ variable JSONL-BYTE-U
    kind JSON:T-STR = if
       JSONL-DECODED JSON:READ-STR
    else JSON:READ-SPAN$ then
-   DECIMAL:EXACT MATCH option
+   NUMBER:EXACT MATCH option
       none OF JSONL-MALFORMED ENDOF
       some OF IMPORT-IDX @ F-PRIORITY REC-CELL ! ENDOF
    ;MATCH
